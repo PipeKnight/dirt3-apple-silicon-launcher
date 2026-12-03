@@ -1,0 +1,1210 @@
+diff --git a/Makefile b/Makefile
+index b6bd44d..fa28c6d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -7,7 +7,7 @@ LDFLAGS = -arch x86_64 -lffi -lcurl -liconv -lz -framework Foundation -framework
+           -Wl,-segaddr,__RESERVE,0x1000 -Wl,-segprot,__RESERVE,rwx,---
+ SRC = src/main.c src/lowmem.c src/cpu.c src/thunks.c src/libc.c src/malloc_zones.c src/format.c src/aio_bridge.c src/media_bridge.c \
+       src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/dirt3_input.m src/dirt3_gamepad.m src/dirt3_window_mode.c src/dirt3_bluetooth_input.m src/legacy.m src/legacy_crypto.c src/cg_thunks.c src/cf_thunks.c src/cf_streams.c src/apple_events.c src/carbon_windows.m src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/dirt3_overlay.m src/dirt3_force_feedback.m src/dirt3_adaptive_triggers.m src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/opencl_bridge.c src/sndmgr.c src/openal.c src/macho.c $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
+-SRC += src/dirt3_audio_haptics.c
++SRC += src/dirt3_audio_haptics.c src/dirt3_trigger_model.c
+ OBJ = $(patsubst patches/%,build/patches/%.o,$(patsubst src/%,build/%.o,$(SRC)))
+ 
+ all: mac32 guest app
+diff --git a/patches/dirt3_2015_version.c b/patches/dirt3_2015_version.c
+index fce4e13..79ad205 100644
+--- a/patches/dirt3_2015_version.c
++++ b/patches/dirt3_2015_version.c
+@@ -9,6 +9,7 @@ static int version_patch_active;
+ static _Thread_local int serializing_web_display;
+ static g32 parse_json, empty_array;
+ static g32 serialize_motion;
++static bool motion_rpm_available;
+ static g32 flash_enter, flash_exit, flash_tick;
+ static g32 mix_rumble;
+ static g32 image_text_start;
+@@ -38,18 +39,41 @@ static void parse_launcher_json(uint32_t *args, struct hres *r)
+ 
+ static struct hfn parse_json_thunk = R("DiRT 3 launcher JSON", parse_launcher_json);
+ extern float dirt3_set_motion_engine_damage(float damage);
++extern float dirt3_set_motion_rpm_ceiling(float ceiling);
++
++static bool serializer_has_rpm_ceiling(g32 text, uint32_t size, g32 entry)
++{
++    // Match the packet's RPM store and its vehicle-relative ceiling load.
++    // The address of the unit conversion constant can differ by edition.
++    static const char load[] = "\xf3\x0f\x10\x86\x18\x1c\0\0\xf3\x0f\x59\x87";
++    static const char cap[] = "\xf3\x0f\x5d\x86\x80\x1c\0\0\xf3\x0f\x11\x85\x94\xfe\xff\xff";
++    if (entry < text || entry - text >= size) return false;
++    size_t available = size - (entry - text);
++    if (available > 0x510) available = 0x510;
++    unsigned matches = 0;
++    for (size_t i = 0; i + 32 <= available; ++i) {
++        const uint8_t *bytes = G2H(entry + i);
++        matches += !memcmp(bytes, load, sizeof(load) - 1) &&
++                   !memcmp(bytes + 16, cap, sizeof(cap) - 1);
++    }
++    return matches == 1;
++}
+ 
+ static void serialize_motion_with_damage(uint32_t *args, struct hres *r)
+ {
+ 	// The second argument is the same player vehicle the serializer uses
+ 	// for pedal and gear signals. The audio code reads engine damage here.
+ 	g32 vehicle = A(1);
+-	float damage = 0;
++	float damage = 0, ceiling = 0;
+ 	if (vehicle >= LOW_START && vehicle <= LOW_END - 0xb99c - sizeof damage)
+ 		memcpy(&damage, G2H(vehicle + 0xb99c), sizeof damage);
+-	float previous = dirt3_set_motion_engine_damage(damage);
++	if (motion_rpm_available && vehicle >= LOW_START && vehicle <= LOW_END - 0x1c80 - sizeof ceiling)
++        memcpy(&ceiling, G2H(vehicle + 0x1c80), sizeof ceiling);
++    float previous = dirt3_set_motion_engine_damage(damage);
++    float previous_ceiling = dirt3_set_motion_rpm_ceiling(ceiling);
+ 	RET(gcall(serialize_motion, 8, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7)));
+ 	dirt3_set_motion_engine_damage(previous);
++    dirt3_set_motion_rpm_ceiling(previous_ceiling);
+ }
+ 
+ static struct hfn motion_thunk = R("DiRT 3 player motion with engine condition", serialize_motion_with_damage);
+@@ -280,12 +304,13 @@ static int apply(struct image *image)
+ 		memcpy(G2H(video_base + 14), &displacement, sizeof displacement);
+ 		fprintf(stderr, "[mac32] DiRT 3 startup video skip requested\n");
+ 	}
+-	if (enabled("MAC32_DIRT3_ADAPTIVE_TRIGGERS") &&
+-		profile->motion.length && matches(text, text_size, profile->motion)) {
++	if ((enabled("MAC32_DIRT3_ADAPTIVE_TRIGGERS") || enabled("MAC32_DIRT3_DS_SHIFT_LIGHTS")) &&
++        profile->motion.length && matches(text, text_size, profile->motion)) {
+ 		g32 call = text + profile->motion.offset + 20;
+ 		int32_t relative;
+ 		memcpy(&relative, G2H(call + 1), sizeof relative);
+ 		serialize_motion = call + 5 + relative;
++        motion_rpm_available = serializer_has_rpm_ceiling(text, text_size, serialize_motion);
+ 		retarget_rel32(call, &motion_thunk);
+ 	}
+ 	if (profile->rumble.length && matches(text, text_size, profile->rumble)) {
+diff --git a/src/dirt3_adaptive_triggers.m b/src/dirt3_adaptive_triggers.m
+index 1a61ee4..9b45086 100644
+--- a/src/dirt3_adaptive_triggers.m
++++ b/src/dirt3_adaptive_triggers.m
+@@ -5,6 +5,7 @@
+ #import <IOKit/hid/IOHIDKeys.h>
+ #include <arpa/inet.h>
+ #include <fcntl.h>
++#include <netdb.h>
+ #include <math.h>
+ #include <os/lock.h>
+ #include <stdatomic.h>
+@@ -13,6 +14,8 @@
+ #include <unistd.h>
+ #include <zlib.h>
+ #include "mac32.h"
++#include "dirt3_audio_haptics.h"
++#include "dirt3_trigger_model.h"
+ 
+ #define LOCAL_IP "127.1.2.3"
+ #define LOCAL_PORT 9
+@@ -26,7 +29,15 @@ static const char saved_motion[] = MOTION_LOCAL " />";
+ 
+ _Static_assert(sizeof(default_motion) == sizeof(local_motion), "the game reads the original file size");
+ 
+-static bool enabled, configured;
++enum trigger_style { STYLE_CLASSIC, STYLE_FORZA, STYLE_OFF };
++
++static bool enabled, configured, route_motion;
++static int telemetry_socket = -1;
++static enum trigger_style brake_style, pulse_style, shift_style;
++static Dirt3TriggerOptions options;
++static Dirt3TriggerState model;
++static Dirt3TriggerInput telemetry;
++static bool shifted_pending;
+ static atomic_bool routed;
+ static os_unfair_lock motion_lock = OS_UNFAIR_LOCK_INIT;
+ static float stage_time;
+@@ -37,6 +48,7 @@ static double brake_slip_since;
+ static int forward_gear;
+ static double forward_gear_at, shift_until;
+ static _Thread_local float player_engine_damage;
++static _Thread_local float player_rpm_ceiling;
+ 
+ struct trigger_effect {
+     uint8_t level;
+@@ -49,7 +61,13 @@ static os_unfair_lock hid_lock = OS_UNFAIR_LOCK_INIT;
+ static double hid_retry_at;
+ static bool bluetooth;
+ static uint8_t bluetooth_sequence;
+-static struct trigger_effect applied[2];
++struct controller_output {
++    uint8_t triggers[2][DIRT3_TRIGGER_BYTES];
++    uint8_t lights[5]; // RGB, player LEDs, brightness mode
++    bool shift_lights, mic_light, mic_on;
++};
++static struct controller_output applied = {.triggers = {{0x05}, {0x05}}};
++static size_t usb_length;
+ static bool trace;
+ void dirt3_adaptive_triggers_reset_idle_device(void);
+ void dirt3_adaptive_triggers_shutdown(void);
+@@ -61,13 +79,114 @@ float dirt3_set_motion_engine_damage(float damage)
+     return previous;
+ }
+ 
++float dirt3_set_motion_rpm_ceiling(float ceiling)
++{
++    float previous = player_rpm_ceiling;
++    player_rpm_ceiling = ceiling >= 250.f && ceiling <= 2200.f ? ceiling : 0;
++    return previous;
++}
++
++static bool option_enabled(const char *key)
++{
++    const char *value = getenv(key);
++    return value && !strcmp(value, "1");
++}
++
++static unsigned option_level(const char *key, unsigned fallback, unsigned maximum)
++{
++    const char *value = getenv(key);
++    if (!value || !*value) return fallback;
++    char *end;
++    unsigned long level = strtoul(value, &end, 10);
++    return *end || level > maximum ? fallback : (unsigned)level;
++}
++
++static enum trigger_style read_style(const char *key)
++{
++    const char *value = getenv(key);
++    if (value && !strcmp(value, "forza")) return STYLE_FORZA;
++    if (value && !strcmp(value, "off")) return STYLE_OFF;
++    return STYLE_CLASSIC;
++}
++
++static void open_telemetry_output(void)
++{
++    const char *endpoint = getenv("MAC32_DIRT3_TELEMETRY_TARGET");
++    if (!endpoint || !*endpoint || strlen(endpoint) >= 80) return;
++    char host[80];
++    const char *port = strrchr(endpoint, ':');
++    if (!port || port <= endpoint || !port[1]) return;
++    size_t length = (size_t)(port++ - endpoint);
++    const char *address = endpoint;
++    if (*address == '[' && length > 2 && address[length - 1] == ']') {
++        ++address;
++        length -= 2;
++    }
++    memcpy(host, address, length);
++    host[length] = 0;
++    char *end;
++    unsigned long number = strtoul(port, &end, 10);
++    if (*end || number < 1 || number > 65535) return;
++
++    struct addrinfo hints = {.ai_socktype = SOCK_DGRAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV};
++    struct addrinfo *resolved = NULL;
++    if (getaddrinfo(host, port, &hints, &resolved) != 0) return;
++    int fd = socket(resolved->ai_family, resolved->ai_socktype, resolved->ai_protocol);
++    if (fd >= 0) {
++        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 &&
++            fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
++            connect(fd, resolved->ai_addr, resolved->ai_addrlen) == 0)
++            telemetry_socket = fd;
++        else
++            close(fd);
++    }
++    freeaddrinfo(resolved);
++    if (telemetry_socket >= 0) LOG("DiRT 3: motion telemetry forwarding enabled\n");
++}
++
++static void load_feedback_options(void)
++{
++    brake_style = read_style("MAC32_DIRT3_BRAKE_STYLE");
++    pulse_style = read_style("MAC32_DIRT3_PULSE_STYLE");
++    shift_style = read_style("MAC32_DIRT3_SHIFT_STYLE");
++    options = dirt3_trigger_options_default();
++    options.brake_curve = enabled && brake_style == STYLE_FORZA;
++    options.abs_pulse = enabled && pulse_style == STYLE_FORZA;
++    options.shift_thump = enabled && shift_style == STYLE_FORZA;
++    options.shift_on_brake = options.shift_thump && option_enabled("MAC32_DIRT3_DS_SHIFT_ON_BRAKE");
++    options.end_wall = options.shift_thump && option_enabled("MAC32_DIRT3_DS_END_WALL");
++    options.brake_wall = enabled && option_enabled("MAC32_DIRT3_DS_BRAKE_WALL");
++    options.handbrake_boost = enabled && option_enabled("MAC32_DIRT3_DS_HANDBRAKE");
++    options.throttle_curve = enabled && option_enabled("MAC32_DIRT3_DS_THROTTLE_CURVE");
++    options.redline_buzz = enabled && option_enabled("MAC32_DIRT3_DS_REDLINE");
++    options.idle_buzz = enabled && option_enabled("MAC32_DIRT3_DS_IDLE");
++    options.wheelspin_buzz = enabled && option_enabled("MAC32_DIRT3_DS_WHEELSPIN");
++    options.shift_lights = option_enabled("MAC32_DIRT3_DS_SHIFT_LIGHTS");
++    options.abs_light = option_enabled("MAC32_DIRT3_DS_BRAKE_LIGHT");
++    options.brake_max_force = option_level("MAC32_DIRT3_BRAKE_FORCE", options.brake_max_force, 255);
++    options.brake_baseline_force = fmin(options.brake_baseline_force, options.brake_max_force);
++    options.abs_strength = option_level("MAC32_DIRT3_PULSE_FORCE", options.abs_strength, 255);
++    options.shift_strength = option_level("MAC32_DIRT3_SHIFT_FORCE", options.shift_strength, 255);
++    options.brightness_percent = option_level("MAC32_DIRT3_LIGHT_BRIGHTNESS", options.brightness_percent, 100);
++    options.abs_frequency = option_level("MAC32_DIRT3_PULSE_FREQUENCY", options.abs_frequency, 60);
++    options.shift_frequency = option_level("MAC32_DIRT3_SHIFT_FREQUENCY", options.shift_frequency, 60);
++    options.shift_duration_ms = option_level("MAC32_DIRT3_SHIFT_LENGTH", options.shift_duration_ms, 500);
++    unsigned shift_point = option_level("MAC32_DIRT3_SHIFT_POINT", 93, 100);
++    options.shift_point_ratio = fmaxf(0.75f, shift_point * 0.01f);
++
++}
++
+ void dirt3_adaptive_triggers_init(void)
+ {
+     const char *option = getenv("MAC32_DIRT3_ADAPTIVE_TRIGGERS");
+     enabled = option && !strcmp(option, "1");
+     configured = enabled || (option && !strcmp(option, "0"));
+     trace = getenv("MAC32_TRACE_DUALSENSE_FF") != NULL;
+-    if (enabled) atexit(dirt3_adaptive_triggers_shutdown);
++    load_feedback_options();
++    open_telemetry_output();
++    route_motion = enabled || options.shift_lights || options.abs_light ||
++        dirt3_audio_haptics_enabled() || telemetry_socket >= 0;
++    if (route_motion) atexit(dirt3_adaptive_triggers_shutdown);
+     dirt3_adaptive_triggers_reset_idle_device();
+ }
+ 
+@@ -81,11 +200,11 @@ static bool is_hardware_config(int fd)
+ 
+ void dirt3_adaptive_triggers_config_read(int fd, void *bytes, int32_t size)
+ {
+-    if (!enabled || size < (int32_t)sizeof(default_motion) - 1) return;
++    if (!route_motion || size < (int32_t)sizeof(default_motion) - 1) return;
+     char *tag = memmem(bytes, (size_t)size, default_motion, sizeof(default_motion) - 1);
+     if (!tag || !is_hardware_config(fd)) return;
+     memcpy(tag, local_motion, sizeof(local_motion) - 1);
+-    if (!atomic_exchange(&routed, true)) LOG("DiRT 3: enabled in-process motion for adaptive triggers\n");
++    if (!atomic_exchange(&routed, true)) LOG("DiRT 3: enabled in-process motion for DualSense feedback\n");
+ }
+ 
+ int32_t dirt3_adaptive_triggers_config_write(int fd, const void *bytes, uint32_t size, off_t offset)
+@@ -125,24 +244,46 @@ static IOHIDDeviceRef open_dualsense(void)
+ {
+     IOHIDManagerRef manager = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
+     if (!manager) return NULL;
+-    NSDictionary *matching = @{
+-        @kIOHIDVendorIDKey: @0x054c, @kIOHIDProductIDKey: @0x0ce6,
+-        @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @5,
+-    };
+-    IOHIDManagerSetDeviceMatching(manager, (CFDictionaryRef)matching);
++    NSArray *matching = @[
++        @{@kIOHIDVendorIDKey: @0x054c, @kIOHIDProductIDKey: @0x0ce6,
++          @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @5},
++        @{@kIOHIDVendorIDKey: @0x054c, @kIOHIDProductIDKey: @0x0df2,
++          @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @5},
++    ];
++    IOHIDManagerSetDeviceMatchingMultiple(manager, (__bridge CFArrayRef)matching);
+     CFSetRef devices = IOHIDManagerCopyDevices(manager);
+     IOHIDDeviceRef device = NULL;
+-    if (devices && CFSetGetCount(devices) == 1) {
++    CFIndex count = devices ? CFSetGetCount(devices) : 0;
++    const char *selected = getenv("MAC32_DIRT3_DS_DEVICE");
++    if (count == 1 && (!selected || !*selected)) {
+         CFSetGetValues(devices, (const void **)&device);
++    } else if (count > 0 && count <= 16 && selected && *selected) {
++        NSString *identifier = [NSString stringWithUTF8String:selected];
++        const void *values[16];
++        CFSetGetValues(devices, values);
++        for (CFIndex index = 0; index < count; ++index) {
++            IOHIDDeviceRef candidate = (IOHIDDeviceRef)values[index];
++            CFTypeRef serial = IOHIDDeviceGetProperty(candidate, CFSTR(kIOHIDSerialNumberKey));
++            CFTypeRef transport = IOHIDDeviceGetProperty(candidate, CFSTR(kIOHIDTransportKey));
++            if (!serial || CFGetTypeID(serial) != CFStringGetTypeID() ||
++                !transport || CFGetTypeID(transport) != CFStringGetTypeID()) continue;
++            NSString *key = [NSString stringWithFormat:@"%@/%@", (NSString *)transport, (NSString *)serial];
++            if (![key isEqualToString:identifier]) continue;
++            if (device) { device = NULL; break; }
++            device = candidate;
++        }
++    }
++    if (device) {
+         CFTypeRef size = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDMaxOutputReportSizeKey));
+         int length = 0;
+         if (size && CFGetTypeID(size) == CFNumberGetTypeID())
+             CFNumberGetValue(size, kCFNumberIntType, &length);
+         CFTypeRef transport = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDTransportKey));
+-        bool wired = transport && CFEqual(transport, CFSTR("USB")) && length == 48;
++        bool wired = transport && CFEqual(transport, CFSTR("USB")) && (length == 48 || length == 64);
+         bool wireless = transport && CFEqual(transport, CFSTR("Bluetooth")) && length >= 78;
+         if ((wired || wireless) && IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
+             bluetooth = wireless;
++            usb_length = wired ? (size_t)length : 0;
+             CFRetain(device);
+         } else {
+             device = NULL;
+@@ -172,44 +313,75 @@ static void encode_trigger(uint8_t *effect, struct trigger_effect setting)
+         effect[3 + byte] = (uint8_t)(strengths >> (8 * byte));
+ }
+ 
+-static bool send_triggers(const struct trigger_effect effects[2])
++static bool triggers_active(const struct controller_output *output)
++{
++    return output->triggers[0][0] != 0x05 || output->triggers[1][0] != 0x05;
++}
++
++static const struct controller_output off = {.triggers = {{0x05}, {0x05}}};
++
++static size_t encode_report(uint8_t report[78], const struct controller_output *output,
++                            bool send_trigger_banks, bool wireless, size_t wired_length, uint8_t sequence)
+ {
+-    // Both framing formats share the effect banks. Only the two trigger
+-    // validity flags are set, leaving rumble, audio and LEDs alone.
+-    uint8_t report[78] = {0}, *payload = report + (bluetooth ? 3 : 1);
+-    payload[0] = 0x0c;
+-    encode_trigger(payload + 10, effects[1]);
+-    encode_trigger(payload + 21, effects[0]);
+-    size_t length = 48;
++    memset(report, 0, 78);
++    uint8_t *payload = report + (wireless ? 3 : 1);
++    if (send_trigger_banks) {
++        payload[0] = 0x0c;
++        memcpy(payload + 10, output->triggers[1], DIRT3_TRIGGER_BYTES);
++        memcpy(payload + 21, output->triggers[0], DIRT3_TRIGGER_BYTES);
++    }
++    if (output->shift_lights || applied.shift_lights) {
++        const uint8_t idle[5] = {10, 10, 10, 0, 2};
++        const uint8_t *lights = output->shift_lights ? output->lights : idle;
++        payload[1] |= 0x14;
++        payload[38] |= 0x01;
++        payload[42] = lights[4];
++        payload[43] = lights[3];
++        memcpy(payload + 44, lights, 3);
++    }
++    if (output->mic_light || applied.mic_light) {
++        payload[1] |= 0x01;
++        payload[8] = output->mic_light && output->mic_on;
++    }
++    size_t length = wired_length;
+     report[0] = 0x02;
+-    if (bluetooth) {
++    if (wireless) {
+         report[0] = 0x31;
+-        report[1] = (bluetooth_sequence++ & 0xf) << 4;
++        report[1] = (sequence & 0xf) << 4;
+         report[2] = 0x10;
+         const uint8_t seed = 0xa2;
+         uint32_t checksum = (uint32_t)crc32(crc32(0, &seed, 1), report, 74);
+         for (unsigned byte = 0; byte < 4; ++byte)
+             report[74 + byte] = (uint8_t)(checksum >> (8 * byte));
+-        length = sizeof(report);
++        length = 78;
+     }
++    return length;
++}
++
++static bool send_output(const struct controller_output *output, bool send_trigger_banks)
++{
++    uint8_t report[78];
++    uint8_t sequence = bluetooth ? bluetooth_sequence++ : 0;
++    size_t length = encode_report(report, output, send_trigger_banks, bluetooth, usb_length, sequence);
+     IOReturn result = IOHIDDeviceSetReport(hid_pad, kIOHIDReportTypeOutput, report[0], report, length);
+     const char *link = bluetooth ? "Bluetooth" : "USB";
+     if (trace && result == kIOReturnSuccess)
+-        LOG("DiRT 3 adaptive triggers: L2=%u R2=%u (%s)\n", effects[0].level, effects[1].level, link);
++        LOG("DiRT 3 feedback: L2 mode=%#x R2 mode=%#x (%s)\n",
++            output->triggers[0][0], output->triggers[1][0], link);
+     else if (result != kIOReturnSuccess)
+-        LOG("DiRT 3 adaptive triggers: %s report failed (%#x)\n", link, result);
++        LOG("DiRT 3 feedback: %s report failed (%#x)\n", link, result);
+     return result == kIOReturnSuccess;
+ }
+ 
+ static void close_triggers(void)
+ {
+     if (!hid_pad) return;
+-    struct trigger_effect off[2] = {0};
+-    if (applied[0].level || applied[1].level) send_triggers(off);
++    if (triggers_active(&applied) || applied.shift_lights || applied.mic_light)
++        send_output(&off, triggers_active(&applied));
+     IOHIDDeviceClose(hid_pad, kIOHIDOptionsTypeNone);
+     CFRelease(hid_pad);
+     hid_pad = NULL;
+-    memset(applied, 0, sizeof(applied));
++    applied = off;
+ }
+ 
+ void dirt3_adaptive_triggers_shutdown(void)
+@@ -227,8 +399,7 @@ void dirt3_adaptive_triggers_reset_idle_device(void)
+         if (!hid_pad) {
+             hid_pad = open_dualsense();
+             if (hid_pad) {
+-                const struct trigger_effect off[2] = {0};
+-                send_triggers(off);
++                send_output(&off, true);
+                 close_triggers();
+             }
+         }
+@@ -236,41 +407,140 @@ void dirt3_adaptive_triggers_reset_idle_device(void)
+     }
+ }
+ 
+-static void update_triggers(void)
++static struct controller_output feedback_at(double time, bool foreground)
+ {
+-    struct trigger_effect next[2] = {0};
+-    double time = seconds();
++    struct controller_output next = off;
++    struct trigger_effect legacy[2] = {0};
+     os_unfair_lock_lock(&motion_lock);
+-    if (time - last_advance < 0.25) {
+-        if (brake_level) {
+-            next[0] = (struct trigger_effect){.level = brake_level, .start_zone = 3};
+-            if (brake_slip_since && fmod(time - brake_slip_since, 0.125) >= 0.065)
+-                next[0] = (struct trigger_effect){0};
+-        }
+-        next[1] = engine_effect;
+-        if (time < shift_until) {
+-            next[1].level = next[1].level + 2;
+-            next[1].start_zone = 2;
++    Dirt3TriggerInput input = telemetry;
++    input.now = time;
++    input.active = foreground && stage_time > 0 && time - last_advance < 0.25;
++    input.shifted = shifted_pending;
++    shifted_pending = false;
++    bool release_brake = input.active && pulse_style == STYLE_CLASSIC && brake_slip_since
++        && fmod(time - brake_slip_since, 0.125) >= 0.065;
++    bool shifting = input.active && shift_style == STYLE_CLASSIC && time < shift_until;
++    if (enabled && input.active) {
++        if (brake_level && (brake_style == STYLE_CLASSIC ||
++            (brake_style == STYLE_OFF && pulse_style == STYLE_CLASSIC && brake_slip_since)))
++            legacy[0] = (struct trigger_effect){.level = brake_level, .start_zone = 3};
++        legacy[1] = engine_effect;
++        if (shifting) {
++            legacy[1].level += 2;
++            legacy[1].start_zone = 2;
+         }
+     }
+     os_unfair_lock_unlock(&motion_lock);
+-    bool active = NSApp.isActive;
++
++    Dirt3TriggerOutput alternate = dirt3_trigger_evaluate(&model, &options, &input);
++    for (unsigned pedal = 0; pedal < 2; ++pedal)
++        encode_trigger(next.triggers[pedal], legacy[pedal]);
++    if (alternate.left_override)
++        memcpy(next.triggers[0], alternate.left, DIRT3_TRIGGER_BYTES);
++    if (release_brake && alternate.left_kind != DIRT3_TRIGGER_EFFECT_SHIFT)
++        memcpy(next.triggers[0], off.triggers[0], DIRT3_TRIGGER_BYTES);
++    if (!shifting && alternate.right_override
++        && (alternate.right_kind != DIRT3_TRIGGER_EFFECT_THROTTLE_CURVE || !legacy[1].level))
++        memcpy(next.triggers[1], alternate.right, DIRT3_TRIGGER_BYTES);
++    next.shift_lights = alternate.write_shift_lights;
++    next.mic_light = alternate.write_abs_light;
++    next.mic_on = alternate.microphone_light;
++    if (next.shift_lights) {
++        const uint8_t lights[5] = {alternate.red, alternate.green, alternate.blue,
++                                   alternate.player_lights, alternate.player_dimming};
++        memcpy(next.lights, lights, sizeof(lights));
++    }
++    return next;
++}
++
++static void update_triggers(void)
++{
++    double time = seconds();
++    bool foreground = NSApp.isActive;
++    struct controller_output next = feedback_at(time, foreground);
+     os_unfair_lock_lock(&hid_lock);
+-    if (!active) {
++    if (!foreground) {
+         close_triggers();
+     } else {
+-        if (!hid_pad && (next[0].level || next[1].level) && time >= hid_retry_at) {
++        bool needs_output = triggers_active(&next) || next.shift_lights || next.mic_light;
++        if (!hid_pad && needs_output && time >= hid_retry_at) {
+             hid_pad = open_dualsense();
+             hid_retry_at = time + 1;
+         }
+-        if (hid_pad && memcmp(next, applied, sizeof(applied))) {
+-            if (send_triggers(next)) memcpy(applied, next, sizeof(applied));
++        bool triggers_changed = memcmp(next.triggers, applied.triggers, sizeof(next.triggers)) != 0;
++        bool lights_changed = next.shift_lights != applied.shift_lights ||
++            next.mic_light != applied.mic_light || next.mic_on != applied.mic_on ||
++            memcmp(next.lights, applied.lights, sizeof(next.lights)) != 0;
++        if (hid_pad && (triggers_changed || lights_changed)) {
++            if (send_output(&next, triggers_changed)) applied = next;
+             else close_triggers();
+         }
+     }
+     os_unfair_lock_unlock(&hid_lock);
+ }
+ 
++int dirt3_dualsense_preview(const char *scenario)
++{
++    bool connection = !strcmp(scenario, "connection");
++    bool curve = !strcmp(scenario, "brake");
++    bool pulse = !strcmp(scenario, "lockup");
++    bool shift = !strcmp(scenario, "shift");
++    if (!connection && !curve && !pulse && !shift) return 1;
++
++    @autoreleasepool {
++        hid_pad = open_dualsense();
++        if (!hid_pad) return 2;
++        bool wrote = true;
++        if (connection) {
++            struct controller_output preview = off;
++            for (unsigned pedal = 0; pedal < 2; ++pedal)
++                encode_trigger(preview.triggers[pedal], (struct trigger_effect){.level = 2, .start_zone = 3});
++            wrote = send_output(&preview, true);
++            if (wrote) { applied = preview; sleep(2); }
++        } else {
++            enabled = true;
++            load_feedback_options();
++            // The preview evaluates the selected effects with a short
++            // sequence of synthetic inputs. It does not open the game.
++            options = (Dirt3TriggerOptions){
++                .brake_curve = !shift && options.brake_curve, .brake_baseline_force = options.brake_baseline_force,
++                .brake_max_force = options.brake_max_force, .brake_exponent = options.brake_exponent,
++                .abs_pulse = pulse && options.abs_pulse, .abs_strength = options.abs_strength,
++                .abs_frequency = options.abs_frequency, .shift_thump = shift && options.shift_thump,
++                .shift_on_brake = shift && options.shift_on_brake, .shift_strength = options.shift_strength,
++                .shift_frequency = options.shift_frequency, .shift_duration_ms = options.shift_duration_ms,
++            };
++            if (shift) brake_style = STYLE_OFF;
++            if (!shift) shift_style = STYLE_OFF;
++            double start = seconds();
++            double next_shift = 0.70;
++            for (double time = start; wrote && time - start < 3.2; time = seconds()) {
++                double elapsed = time - start;
++                stage_time = 1;
++                last_advance = time;
++                float braking = shift ? 0 : pulse ? 0.85f : clamp_unit((float)(elapsed - 0.6) / 2.3f);
++                brake_level = braking > 0.20f ? (unsigned)roundf(braking * 4.f) : 0;
++                brake_slip_since = pulse && elapsed > 0.55 ? start + 0.55 : 0;
++                telemetry = (Dirt3TriggerInput){.available = DIRT3_TRIGGER_BRAKING_LOCKUP | DIRT3_TRIGGER_THROTTLE,
++                    .speed = 20, .brake = braking, .braking_lockup = brake_slip_since > 0, .throttle = 0.76f};
++                if (shift && elapsed > next_shift) {
++                    shift_until = time + 0.15;
++                    shifted_pending = true;
++                    next_shift += 0.85;
++                }
++                struct controller_output preview = feedback_at(time, true);
++                if (memcmp(preview.triggers, applied.triggers, sizeof(preview.triggers))) {
++                    wrote = send_output(&preview, true);
++                    if (wrote) applied = preview;
++                }
++                usleep(30000);
++            }
++        }
++        close_triggers();
++        return wrote ? 0 : 1;
++    }
++}
++
+ static void start_updates(void)
+ {
+     static dispatch_once_t once;
+@@ -308,6 +578,8 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+     float data[38];
+     if (size != sizeof(data)) return true;
+     memcpy(data, bytes, sizeof(data));
++    if (telemetry_socket >= 0)
++        send(telemetry_socket, data, sizeof(data), MSG_DONTWAIT);
+     float stage = data[0], speed = data[7], wheel_left = data[27], wheel_right = data[28];
+     float brake = data[31], gear = data[33], longitudinal_g = data[35];
+     if (!isfinite(stage) || stage < 0 || !isfinite(speed) || speed < 0 ||
+@@ -324,12 +596,14 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+             brake_slip_since = 0;
+             forward_gear = 0;
+             shift_until = 0;
++            shifted_pending = false;
+         }
+         if (stage > 0 && speed > 2 && gear >= 1 && gear <= 9 && gear == (int)gear) {
+             // A short trip through neutral during a shift keeps the old gear.
+             // Seed the first gear without firing on starts or after a pause.
+             if (forward_gear && forward_gear != (int)gear && now - forward_gear_at < 0.35) {
+                 shift_until = now + 0.15;
++                shifted_pending = true;
+                 if (trace) LOG("DiRT 3 adaptive triggers: shift %d -> %d\n", forward_gear, (int)gear);
+             }
+             forward_gear = (int)gear;
+@@ -337,8 +611,10 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+         } else if (stage <= 0 || speed <= 2 || gear != 0) {
+             forward_gear = 0;
+             shift_until = 0;
++            shifted_pending = false;
+         }
+         last_advance = now;
++        if (stage > 0) dirt3_audio_haptics_note_race_tick();
+     }
+     stage_time = stage;
+     // Use the actual engine damage, leaving a nearly undamaged throttle light.
+@@ -357,6 +633,29 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+         LOG("DiRT 3 adaptive triggers: engine damage %.3f, throttle force %u from zone %u\n",
+             player_engine_damage, engine_effect.level, engine_effect.start_zone);
+     if (stage > 0) {
++        telemetry = (Dirt3TriggerInput){
++            .available = DIRT3_TRIGGER_BRAKING_LOCKUP | DIRT3_TRIGGER_WHEEL_SPEED,
++            .speed = speed, .brake = brake, .gear = forward_gear,
++            .wheel_speed = {wheel_left, wheel_right, data[25], data[26]},
++        };
++        if (data[29] >= 0 && data[29] <= 1) {
++            telemetry.throttle = data[29];
++            telemetry.available |= DIRT3_TRIGGER_THROTTLE;
++        }
++        if (data[32] >= 0 && data[32] <= 1) {
++            telemetry.handbrake = data[32] >= 0.1f;
++            telemetry.available |= DIRT3_TRIGGER_HANDBRAKE;
++        }
++        if (data[37] >= 0 && data[37] < 2000) {
++            telemetry.rpm = data[37] * 10.f;
++            telemetry.available |= DIRT3_TRIGGER_RPM;
++            if (player_rpm_ceiling > 0) {
++                telemetry.rpm_limit = player_rpm_ceiling * 10.f;
++                telemetry.available |= DIRT3_TRIGGER_RPM_LIMIT;
++            }
++        }
++        if (!isfinite(data[25]) || !isfinite(data[26]))
++            telemetry.available &= ~DIRT3_TRIGGER_WHEEL_SPEED;
+         float wheels = (fabsf(wheel_left) + fabsf(wheel_right)) * 0.5f;
+         float braking = speed > 3 ? clamp_unit((brake - 0.20f) / 0.80f) : 0;
+         float slip = speed > 3 ? clamp_unit((speed - wheels) / speed) : 0;
+@@ -374,7 +673,9 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+             brake_slip_since = last_advance;
+             if (trace) LOG("DiRT 3 adaptive triggers: braking slip %.2f\n", slip);
+         }
++        telemetry.braking_lockup = slipping;
+     } else {
++        dirt3_audio_haptics_stop_race();
+         brake_level = 0;
+         brake_force = 0;
+         brake_slip_since = 0;
+@@ -384,6 +685,6 @@ bool dirt3_adaptive_triggers_send(const void *bytes, uint32_t size, const struct
+         static atomic_flag logged = ATOMIC_FLAG_INIT;
+         if (!atomic_flag_test_and_set(&logged)) LOG("DiRT 3: received extended motion for adaptive triggers\n");
+     }
+-    start_updates();
++    if (enabled || options.shift_lights || options.abs_light) start_updates();
+     return true;
+ }
+diff --git a/src/dirt3_trigger_model.c b/src/dirt3_trigger_model.c
+new file mode 100644
+index 0000000..1399b3a
+--- /dev/null
++++ b/src/dirt3_trigger_model.c
+@@ -0,0 +1,369 @@
++#include "dirt3_trigger_model.h"
++
++#include <math.h>
++#include <stddef.h>
++
++enum {
++    TRIGGER_OFF = 0x05,
++    TRIGGER_RIGID = 0x01,
++    TRIGGER_VIBRATE = 0x06,
++    TRIGGER_RIGID_ZONES = 0x21,
++    TRIGGER_VIBRATE_ZONES = 0x26,
++    TRIGGER_ZONES = 10,
++};
++
++Dirt3TriggerOptions dirt3_trigger_options_default(void)
++{
++    return (Dirt3TriggerOptions){
++        .brightness_percent = 30,
++        .abs_frequency = 10,
++        .abs_strength = 20,
++        .shift_frequency = 10,
++        .shift_strength = 255,
++        .shift_duration_ms = 100,
++        .shift_point_ratio = 0.93f,
++        .brake_baseline_force = 18,
++        .brake_max_force = 80,
++        .brake_exponent = 5,
++        .throttle_baseline_force = 1,
++        .throttle_max_force = 8,
++        .throttle_exponent = 5,
++        .handbrake_force = 60,
++        .brake_wall_zone = 5,
++        .brake_wall_strength = 8,
++        .end_wall_zones = 2,
++        .redline_strength = 12,
++        .wheelspin_strength = 3,
++        .idle_strength = 30,
++    };
++}
++
++static float unit(float value)
++{
++    return fmaxf(0, fminf(1, value));
++}
++
++static uint8_t byte(unsigned value)
++{
++    return value > 255 ? 255 : (uint8_t)value;
++}
++
++static unsigned pedal_force(float pedal, unsigned start, unsigned end, float exponent)
++{
++    const float dead_zone = 50.f / 255.f;
++    const float wall_entry = 250.f / 255.f;
++    const float position = unit((pedal - dead_zone) / (wall_entry - dead_zone));
++    const float curve = isfinite(exponent) && exponent > 0 ? exponent : 1;
++    return (unsigned)roundf(byte(start) + ((float)byte(end) - byte(start)) * powf(position, curve));
++}
++
++static void rigid(uint8_t effect[DIRT3_TRIGGER_BYTES], unsigned force)
++{
++    if (!force) return;
++    effect[0] = TRIGGER_RIGID;
++    effect[2] = byte(force);
++}
++
++static void buzz(uint8_t effect[DIRT3_TRIGGER_BYTES], unsigned frequency, unsigned force)
++{
++    if (!frequency || !force) return;
++    effect[0] = TRIGGER_VIBRATE;
++    effect[1] = byte(frequency);
++    effect[2] = byte(force);
++}
++
++static void zoned(uint8_t effect[DIRT3_TRIGGER_BYTES], uint8_t mode, unsigned zone,
++                  unsigned strength, unsigned end_zones)
++{
++    uint16_t mask = 0;
++    uint32_t packed = 0;
++    unsigned first_end_zone = end_zones > TRIGGER_ZONES ? 0 : TRIGGER_ZONES - end_zones;
++    if (strength > 8) strength = 8;
++    for (unsigned index = 0; index < TRIGGER_ZONES; ++index) {
++        unsigned level = index >= first_end_zone ? 8 : index >= zone ? strength : 0;
++        if (!level) continue;
++        mask |= (uint16_t)(1u << index);
++        packed |= (level - 1) << (3 * index);
++    }
++    if (!mask) return;
++    effect[0] = mode;
++    effect[1] = (uint8_t)mask;
++    effect[2] = (uint8_t)(mask >> 8);
++    for (unsigned i = 0; i < 4; ++i)
++        effect[3 + i] = (uint8_t)(packed >> (8 * i));
++}
++
++static bool wall_active(float pedal, bool already_engaged)
++{
++    return pedal >= (already_engaged ? 200.f : 250.f) / 255.f;
++}
++
++static void shift_thump(uint8_t effect[DIRT3_TRIGGER_BYTES], const Dirt3TriggerOptions *options, float pedal)
++{
++    if (pedal >= 253.f / 255.f && options->end_wall) {
++        unsigned amplitude = (unsigned)byte(options->shift_strength) / 32 + 1;
++        zoned(effect, TRIGGER_VIBRATE_ZONES, 0, amplitude, options->end_wall_zones);
++        return;
++    }
++    buzz(effect, options->shift_frequency, options->shift_strength);
++}
++
++static float peak(const float values[DIRT3_WHEEL_COUNT], unsigned mask)
++{
++    float maximum = 0;
++    for (unsigned i = 0; i < DIRT3_WHEEL_COUNT; ++i)
++        if ((mask & (1u << i)) && isfinite(values[i])) maximum = fmaxf(maximum, fabsf(values[i]));
++    return maximum;
++}
++
++static bool is_locking(const Dirt3TriggerState *state, const Dirt3TriggerInput *input)
++{
++    unsigned wheels = (1u << DIRT3_WHEEL_COUNT) - 1;
++    if (input->available & (DIRT3_TRIGGER_WHEEL_SLIP | DIRT3_TRIGGER_WHEEL_COMBINED_SLIP)) {
++        if (input->speed < (15.f / 3.6f) || input->brake < (80.f / 255.f)) return false;
++        return ((input->available & DIRT3_TRIGGER_WHEEL_SLIP) && peak(input->wheel_slip, wheels) >= 1)
++            || ((input->available & DIRT3_TRIGGER_WHEEL_COMBINED_SLIP) && peak(input->wheel_combined_slip, wheels) >= 1);
++    }
++    if (input->available & DIRT3_TRIGGER_BRAKING_LOCKUP) return input->braking_lockup;
++    if (!(input->available & DIRT3_TRIGGER_ESTIMATED_SLIP) || !isfinite(input->estimated_slip)
++        || input->speed <= 5 || input->brake < 0.55f) return false;
++    if ((input->available & DIRT3_TRIGGER_LONGITUDINAL_G)
++        && (!isfinite(input->longitudinal_g) || input->longitudinal_g > -0.20f || input->longitudinal_g <= -3.f))
++        return false;
++    return input->estimated_slip >= (state->slipping ? 0.09f : 0.16f);
++}
++
++static float median_limiter(const Dirt3TriggerState *state)
++{
++    float sorted[9];
++    for (unsigned i = 0; i < state->limiter_count; ++i) {
++        float sample = state->limiter_samples[i];
++        unsigned position = i;
++        while (position > 0 && sorted[position - 1] > sample) {
++            sorted[position] = sorted[position - 1];
++            --position;
++        }
++        sorted[position] = sample;
++    }
++    unsigned middle = state->limiter_count / 2;
++    return state->limiter_count % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) * 0.5f;
++}
++
++static float shift_point(Dirt3TriggerState *state, const Dirt3TriggerOptions *options, const Dirt3TriggerInput *input)
++{
++    const unsigned rpm_signals = DIRT3_TRIGGER_RPM | DIRT3_TRIGGER_RPM_LIMIT;
++    if ((input->available & rpm_signals) != rpm_signals || !isfinite(input->rpm) || !isfinite(input->rpm_limit)
++        || input->rpm < 0 || input->rpm_limit < 100 || !isfinite(options->shift_point_ratio)
++        || options->shift_point_ratio <= 0) return 0;
++
++    const unsigned learning_signals = DIRT3_TRIGGER_POWER | DIRT3_TRIGGER_CAR_KEY | DIRT3_TRIGGER_THROTTLE;
++    if ((input->available & learning_signals) == learning_signals) {
++        if (!state->has_car || input->car_key != state->car_key) {
++            state->has_car = true;
++            state->car_key = input->car_key;
++            state->gear = input->gear;
++            state->gear_since = input->now;
++            state->limiter_count = state->limiter_next = 0;
++            state->last_limiter_hit = input->now - 1;
++        }
++        if (input->gear != state->gear) {
++            state->gear = input->gear;
++            state->gear_since = input->now;
++        }
++        if (input->gear > 0 && input->throttle >= 160.f / 255.f && isfinite(input->power) && input->power <= 0
++            && input->rpm > input->rpm_limit * 0.80f && input->rpm <= input->rpm_limit
++            && input->now - state->gear_since > 0.5 && input->now - state->last_limiter_hit >= 1) {
++            state->limiter_samples[state->limiter_next] = input->rpm;
++            state->limiter_next = (state->limiter_next + 1) % 9;
++            if (state->limiter_count < 9) ++state->limiter_count;
++            state->last_limiter_hit = input->now;
++        }
++        if (state->limiter_count >= 3)
++            return median_limiter(state) * unit(options->shift_point_ratio);
++    }
++
++    // Before observing enough limiter events, approximate from the supplied max,
++    // never from the highest (and possibly ordinary) RPM seen during this run.
++    float estimate = 0.85f + (input->rpm_limit - 5000) * (0.122f / 5500);
++    estimate = fmaxf(0.80f, fminf(0.98f, estimate));
++    return input->rpm_limit * estimate * unit(options->shift_point_ratio);
++}
++
++static bool driven_wheelspin(const Dirt3TriggerInput *input, unsigned mask)
++{
++    if (input->speed < (5.f / 3.6f)) {
++        if (input->available & DIRT3_TRIGGER_WHEEL_ROTATION)
++            return peak(input->wheel_rotation, mask) >= 30;
++        if (input->available & DIRT3_TRIGGER_WHEEL_SPEED)
++            return peak(input->wheel_speed, mask) >= 8;
++        return false;
++    }
++    if (input->available & DIRT3_TRIGGER_WHEEL_COMBINED_SLIP)
++        return peak(input->wheel_combined_slip, mask) >= 1;
++    if (input->available & DIRT3_TRIGGER_WHEEL_SLIP) {
++        for (unsigned i = 0; i < DIRT3_WHEEL_COUNT; ++i)
++            if ((mask & (1u << i)) && isfinite(input->wheel_slip[i]) && input->wheel_slip[i] >= 1) return true;
++        return false;
++    }
++    if (input->available & DIRT3_TRIGGER_WHEEL_SPEED)
++        return peak(input->wheel_speed, mask) > input->speed * 1.25f + 1.f;
++    return false;
++}
++
++static bool wheelspin_buzz(uint8_t effect[DIRT3_TRIGGER_BYTES], const Dirt3TriggerOptions *options,
++                           const Dirt3TriggerInput *input)
++{
++    const unsigned all = (1u << DIRT3_WHEEL_COUNT) - 1;
++    unsigned mask = (input->available & DIRT3_TRIGGER_DRIVEN_WHEELS) ? all & input->driven_wheels : all;
++    if (!mask || !options->wheelspin_strength || !driven_wheelspin(input, mask)) return false;
++
++    unsigned strength = byte(options->wheelspin_strength), frequency = 130;
++    if ((input->available & DIRT3_TRIGGER_PUDDLE_DEPTH) && peak(input->puddle_depth, mask) > 0) {
++        strength = 1;
++    } else if (input->available & DIRT3_TRIGGER_SURFACE_RUMBLE) {
++        float rumble = peak(input->surface_rumble, mask);
++        if (rumble > 0.30f) {
++            frequency = 15;
++            strength *= 3;
++        } else if (rumble > 0.10f) {
++            frequency = 45;
++            strength *= 2;
++        }
++    }
++    buzz(effect, frequency, strength);
++    return true;
++}
++
++static Dirt3TriggerEffect evaluate_brake(Dirt3TriggerState *state, const Dirt3TriggerOptions *options,
++                                        const Dirt3TriggerInput *input, Dirt3TriggerOutput *result)
++{
++    state->brake_end_wall = options->shift_on_brake && options->end_wall
++        && wall_active(input->brake, state->brake_end_wall);
++
++    if (options->shift_on_brake && input->now < state->shift_until) {
++        shift_thump(result->left, options, input->brake);
++        return DIRT3_TRIGGER_EFFECT_SHIFT;
++    }
++    if (options->abs_pulse && options->abs_strength && options->abs_frequency && state->slipping) {
++        buzz(result->left, options->abs_frequency, options->abs_strength);
++        return DIRT3_TRIGGER_EFFECT_ABS;
++    }
++    if (state->brake_end_wall) {
++        zoned(result->left, TRIGGER_RIGID_ZONES, TRIGGER_ZONES, 0, options->end_wall_zones);
++        return DIRT3_TRIGGER_EFFECT_END_WALL;
++    }
++    if (options->brake_wall) {
++        zoned(result->left, TRIGGER_RIGID_ZONES, options->brake_wall_zone,
++              options->brake_wall_strength, options->end_wall_zones);
++        return DIRT3_TRIGGER_EFFECT_BRAKE_WALL;
++    }
++    unsigned extra_force = (options->handbrake_boost && (input->available & DIRT3_TRIGGER_HANDBRAKE)
++        && input->handbrake) ? byte(options->handbrake_force) : 0;
++    if (options->brake_curve) {
++        unsigned force = pedal_force(input->brake, options->brake_baseline_force, options->brake_max_force,
++                                      options->brake_exponent);
++        rigid(result->left, force + extra_force);
++        return DIRT3_TRIGGER_EFFECT_BRAKE_CURVE;
++    }
++    if (extra_force) {
++        rigid(result->left, extra_force);
++        return DIRT3_TRIGGER_EFFECT_HANDBRAKE;
++    }
++    return DIRT3_TRIGGER_EFFECT_NONE;
++}
++
++static Dirt3TriggerEffect evaluate_throttle(Dirt3TriggerState *state, const Dirt3TriggerOptions *options,
++                                           const Dirt3TriggerInput *input, float point, Dirt3TriggerOutput *result)
++{
++    bool throttle_valid = (input->available & DIRT3_TRIGGER_THROTTLE) && isfinite(input->throttle);
++    float throttle = throttle_valid ? unit(input->throttle) : 0;
++    bool engine_running = !(input->available & DIRT3_TRIGGER_RPM) || (isfinite(input->rpm) && input->rpm > 0);
++    bool burnout = (input->available & DIRT3_TRIGGER_HANDBRAKE) && input->handbrake && input->speed < (1.f / 3.6f);
++    state->throttle_end_wall = options->shift_thump && options->end_wall && throttle_valid
++        && wall_active(throttle, state->throttle_end_wall);
++
++    if (options->redline_buzz && point > 0 && throttle_valid && throttle >= 50.f / 255.f && input->rpm >= point)
++        state->redline_until = input->now + 0.12;
++    if (options->shift_thump && input->now < state->shift_until) {
++        shift_thump(result->right, options, throttle);
++        return DIRT3_TRIGGER_EFFECT_SHIFT;
++    }
++    if (options->idle_buzz && engine_running && throttle > 0 && throttle <= (64.f / 255.f) && input->speed < (5.f / 3.6f)) {
++        if (options->idle_strength) buzz(result->right, 30, fmod(input->now, 0.50) < 0.25 ? options->idle_strength : 1);
++        return DIRT3_TRIGGER_EFFECT_IDLE;
++    }
++    if (options->redline_buzz && ((point > 0 && input->now < state->redline_until) || (burnout && throttle >= 0.80f))) {
++        buzz(result->right, 30, options->redline_strength);
++        return DIRT3_TRIGGER_EFFECT_REDLINE;
++    }
++    if (options->wheelspin_buzz && throttle >= 50.f / 255.f && wheelspin_buzz(result->right, options, input))
++        return DIRT3_TRIGGER_EFFECT_WHEELSPIN;
++    if (state->throttle_end_wall) {
++        zoned(result->right, TRIGGER_RIGID_ZONES, TRIGGER_ZONES, 0, options->end_wall_zones);
++        return DIRT3_TRIGGER_EFFECT_END_WALL;
++    }
++    if (options->throttle_curve && throttle_valid) {
++        rigid(result->right, pedal_force(throttle, options->throttle_baseline_force,
++              options->throttle_max_force, options->throttle_exponent));
++        return DIRT3_TRIGGER_EFFECT_THROTTLE_CURVE;
++    }
++    return DIRT3_TRIGGER_EFFECT_NONE;
++}
++
++static void rev_lights(Dirt3TriggerOutput *result, const Dirt3TriggerInput *input, float point, unsigned percent)
++{
++    if (point <= 0 || input->rpm <= 0) return;
++    float idle = (input->available & DIRT3_TRIGGER_IDLE_RPM) && isfinite(input->idle_rpm)
++        ? fmaxf(0, input->idle_rpm) : 0;
++    if (point <= idle) return;
++
++    float brightness = unit(percent / 100.f);
++    result->write_shift_lights = true;
++    result->player_dimming = brightness > 2.f / 3.f ? 0 : brightness > 1.f / 3.f ? 1 : 2;
++    if (brightness <= 0) return;
++    float progress = floorf(unit(((input->rpm - idle) / (point - idle) - 0.60f) / 0.40f) * 16.f) / 16.f;
++    if (progress < 1.f) {
++        result->red = (uint8_t)roundf(unit(progress * 2.f) * 255.f * brightness);
++        result->green = (uint8_t)roundf(unit((1.f - progress) * 2.f) * 255.f * brightness);
++        unsigned count = (unsigned)ceilf(progress * 5.f);
++        result->player_lights = (uint8_t)((0x1fu << (5 - count)) & 0x1fu);
++    } else if (fmod(input->now, 0.20) < 0.10) {
++        result->red = (uint8_t)roundf(255.f * brightness);
++        result->player_lights = 0x1f;
++    }
++}
++
++Dirt3TriggerOutput dirt3_trigger_evaluate(Dirt3TriggerState *state,
++    const Dirt3TriggerOptions *options, const Dirt3TriggerInput *input)
++{
++    Dirt3TriggerOutput result = {.left = {TRIGGER_OFF}, .right = {TRIGGER_OFF}};
++    if (!input->active || !isfinite(input->now) || input->now < 0
++        || !isfinite(input->speed) || input->speed < 0 || !isfinite(input->brake)) {
++        state->brake_end_wall = state->throttle_end_wall = state->slipping = false;
++        state->shift_until = state->redline_until = state->abs_since = 0;
++        state->gear = 0;
++        return result;
++    }
++
++    if (input->shifted && (options->shift_thump || options->shift_on_brake)
++        && options->shift_strength && options->shift_duration_ms)
++        state->shift_until = input->now + options->shift_duration_ms / 1000.0;
++    bool locking = is_locking(state, input);
++    if (locking && !state->slipping) state->abs_since = input->now;
++    state->slipping = locking;
++
++    float point = options->redline_buzz || options->shift_lights ? shift_point(state, options, input) : 0;
++    result.left_kind = evaluate_brake(state, options, input, &result);
++    result.right_kind = evaluate_throttle(state, options, input, point, &result);
++    result.left_override = result.left_kind != DIRT3_TRIGGER_EFFECT_NONE;
++    result.right_override = result.right_kind != DIRT3_TRIGGER_EFFECT_NONE;
++
++    if (options->shift_lights) rev_lights(&result, input, point, options->brightness_percent);
++    if (options->abs_light) {
++        result.write_abs_light = (input->available & (DIRT3_TRIGGER_BRAKING_LOCKUP | DIRT3_TRIGGER_ESTIMATED_SLIP
++            | DIRT3_TRIGGER_WHEEL_SLIP | DIRT3_TRIGGER_WHEEL_COMBINED_SLIP)) != 0;
++        result.microphone_light = locking && options->abs_frequency
++            && fmod((input->now - state->abs_since) * options->abs_frequency, 1) < 0.5;
++    }
++    return result;
++}
+diff --git a/src/dirt3_trigger_model.h b/src/dirt3_trigger_model.h
+new file mode 100644
+index 0000000..9a84156
+--- /dev/null
++++ b/src/dirt3_trigger_model.h
+@@ -0,0 +1,140 @@
++#ifndef DIRT3_TRIGGER_MODEL_H
++#define DIRT3_TRIGGER_MODEL_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++enum {
++    DIRT3_TRIGGER_BYTES = 11,
++    DIRT3_WHEEL_FL = 0,
++    DIRT3_WHEEL_FR = 1,
++    DIRT3_WHEEL_RL = 2,
++    DIRT3_WHEEL_RR = 3,
++    DIRT3_WHEEL_COUNT = 4,
++};
++
++enum Dirt3TriggerSignal {
++    DIRT3_TRIGGER_THROTTLE = 1u << 0,
++    DIRT3_TRIGGER_HANDBRAKE = 1u << 1,
++    DIRT3_TRIGGER_ESTIMATED_SLIP = 1u << 2,
++    DIRT3_TRIGGER_LONGITUDINAL_G = 1u << 3,
++    DIRT3_TRIGGER_WHEEL_SLIP = 1u << 4,
++    DIRT3_TRIGGER_WHEEL_COMBINED_SLIP = 1u << 5,
++    DIRT3_TRIGGER_WHEEL_ROTATION = 1u << 6,
++    DIRT3_TRIGGER_WHEEL_SPEED = 1u << 7,
++    DIRT3_TRIGGER_DRIVEN_WHEELS = 1u << 8,
++    DIRT3_TRIGGER_SURFACE_RUMBLE = 1u << 9,
++    DIRT3_TRIGGER_PUDDLE_DEPTH = 1u << 10,
++    DIRT3_TRIGGER_RPM = 1u << 11,
++    DIRT3_TRIGGER_RPM_LIMIT = 1u << 12,
++    DIRT3_TRIGGER_IDLE_RPM = 1u << 13,
++    DIRT3_TRIGGER_POWER = 1u << 14,
++    DIRT3_TRIGGER_CAR_KEY = 1u << 15,
++    DIRT3_TRIGGER_BRAKING_LOCKUP = 1u << 16,
++};
++
++typedef struct {
++    bool brake_curve;
++    bool abs_pulse;
++    bool shift_thump;
++    bool shift_on_brake;
++    bool end_wall;
++    bool brake_wall;
++    bool handbrake_boost;
++    bool throttle_curve;
++    bool redline_buzz;
++    bool idle_buzz;
++    bool wheelspin_buzz;
++    bool shift_lights;
++    bool abs_light;
++    unsigned brightness_percent;
++    unsigned abs_frequency;
++    unsigned abs_strength;
++    unsigned shift_frequency;
++    unsigned shift_strength;
++    unsigned shift_duration_ms;
++    float shift_point_ratio;
++    unsigned brake_baseline_force, brake_max_force;
++    float brake_exponent;
++    unsigned throttle_baseline_force, throttle_max_force;
++    float throttle_exponent;
++    unsigned handbrake_force;
++    unsigned brake_wall_zone, brake_wall_strength, end_wall_zones;
++    unsigned redline_strength, wheelspin_strength, idle_strength;
++} Dirt3TriggerOptions;
++
++typedef struct {
++    bool active;
++    bool shifted;                  // A validated forward gear change, once per shift.
++    bool braking_lockup;           // Host's existing lockup estimate, when available.
++    bool handbrake;
++    uint32_t available;            // Only set for signals actually supplied by DiRT 3.
++    uint64_t car_key;               // Car and tune identity for learned redline.
++    double now;                    // Monotonic seconds, with a continuous time base.
++    float speed;                   // m/s
++    float brake;                   // 0..1
++    float throttle;                // 0..1
++    float estimated_slip;          // 0..1, e.g. average front-wheel estimate.
++    float longitudinal_g;
++    float wheel_slip[DIRT3_WHEEL_COUNT];
++    float wheel_combined_slip[DIRT3_WHEEL_COUNT];
++    float wheel_rotation[DIRT3_WHEEL_COUNT];   // rad/s
++    float wheel_speed[DIRT3_WHEEL_COUNT];      // m/s
++    float surface_rumble[DIRT3_WHEEL_COUNT];
++    float puddle_depth[DIRT3_WHEEL_COUNT];
++    unsigned driven_wheels;        // Bit N corresponds to wheel N.
++    int gear;                      // Positive for forward gears.
++    float rpm;
++    float rpm_limit;
++    float idle_rpm;
++    float power;                   // Watts.
++} Dirt3TriggerInput;
++
++typedef enum {
++    DIRT3_TRIGGER_EFFECT_NONE,
++    DIRT3_TRIGGER_EFFECT_SHIFT,
++    DIRT3_TRIGGER_EFFECT_ABS,
++    DIRT3_TRIGGER_EFFECT_END_WALL,
++    DIRT3_TRIGGER_EFFECT_BRAKE_WALL,
++    DIRT3_TRIGGER_EFFECT_BRAKE_CURVE,
++    DIRT3_TRIGGER_EFFECT_HANDBRAKE,
++    DIRT3_TRIGGER_EFFECT_THROTTLE_CURVE,
++    DIRT3_TRIGGER_EFFECT_REDLINE,
++    DIRT3_TRIGGER_EFFECT_IDLE,
++    DIRT3_TRIGGER_EFFECT_WHEELSPIN,
++} Dirt3TriggerEffect;
++
++typedef struct {
++    bool left_override;             // false leaves the existing DiRT 3 effect in charge.
++    bool right_override;
++    Dirt3TriggerEffect left_kind, right_kind;
++    uint8_t left[DIRT3_TRIGGER_BYTES];
++    uint8_t right[DIRT3_TRIGGER_BYTES];
++    bool write_shift_lights;
++    bool write_abs_light;
++    uint8_t red, green, blue;
++    uint8_t player_lights;
++    uint8_t player_dimming;         // Hardware scale: 0 bright, 2 dim.
++    bool microphone_light;
++} Dirt3TriggerOutput;
++
++typedef struct {
++    bool brake_end_wall, throttle_end_wall, slipping;
++    double shift_until, redline_until, abs_since;
++    bool has_car;
++    uint64_t car_key;
++    int gear;
++    double gear_since, last_limiter_hit;
++    float limiter_samples[9];
++    unsigned limiter_count, limiter_next;
++} Dirt3TriggerState;
++
++// Optional effects start disabled. Set their booleans independently.
++Dirt3TriggerOptions dirt3_trigger_options_default(void);
++
++// Can run on a timer with the last input snapshot. Supply shifted only once.
++// A false active value clears momentary events and relinquishes all outputs.
++Dirt3TriggerOutput dirt3_trigger_evaluate(Dirt3TriggerState *state,
++    const Dirt3TriggerOptions *options, const Dirt3TriggerInput *input);
++
++#endif
+diff --git a/src/main.c b/src/main.c
+index 91fe9b1..a67e569 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -168,6 +168,10 @@ static void *churn_thread(void *fn) { gcall((g32)(uintptr_t)fn, 1, 1); return NU
+ 
+ int main(int argc, char **argv)
+ {
++    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--dirt3-dualsense-preview")) {
++        extern int dirt3_dualsense_preview(const char *scenario);
++        return dirt3_dualsense_preview(argc == 3 ? argv[2] : "connection");
++    }
+ 	int i = 1;
+ 	const char *t0 = NULL, *deps = NULL, *selftest = NULL;
+ 	for (; i < argc && argv[i][0] == '-'; i++) {

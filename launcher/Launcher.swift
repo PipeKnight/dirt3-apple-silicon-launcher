@@ -38,7 +38,16 @@ private func isSteamGame(_ game: URL) -> Bool {
 }
 
 @MainActor
+@main
 private final class Launcher: NSObject, NSApplicationDelegate {
+    static func main() {
+        let application = NSApplication.shared
+        let launcher = Launcher()
+        application.delegate = launcher
+        application.setActivationPolicy(.regular)
+        withExtendedLifetime(launcher) { application.run() }
+    }
+
     private let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 500, height: 305),
         styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false
@@ -51,6 +60,8 @@ private final class Launcher: NSObject, NSApplicationDelegate {
     private let skipVideos = NSButton(checkboxWithTitle: "Skip startup videos", target: nil, action: nil)
     private let windowed = NSButton(checkboxWithTitle: "Run in a window", target: nil, action: nil)
     private let adaptiveTriggers = NSButton(checkboxWithTitle: "Enable Adaptive Triggers", target: nil, action: nil)
+    private let dualSense = NSButton(title: "DualSense Settings…", target: nil, action: nil)
+    private lazy var dualSensePanel = DualSensePanel()
     private var game: URL?
     private var process: Process?
     private var lastLog: URL?
@@ -73,6 +84,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         configure(play, #selector(startGame))
         configure(choose, #selector(chooseGame))
         configure(logs, #selector(showLogs))
+        configure(dualSense, #selector(showDualSense))
         skipVideos.target = self
         skipVideos.action = #selector(saveStartupVideoPreference)
         windowed.target = self
@@ -91,11 +103,13 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         let actions = NSStackView(views: [logs, NSView(), choose, play])
         actions.orientation = .horizontal
         actions.spacing = 8
-        let fields = NSStackView(views: [title, subtitle, path, skipVideos, windowed, adaptiveTriggers, triggerTip, status, actions])
+        let controller = NSStackView(views: [adaptiveTriggers, dualSense])
+        controller.spacing = 12
+        let fields = NSStackView(views: [title, subtitle, path, skipVideos, windowed, controller, triggerTip, status, actions])
         fields.orientation = .vertical
         fields.alignment = .leading
         fields.spacing = 12
-        fields.setCustomSpacing(4, after: adaptiveTriggers)
+        fields.setCustomSpacing(4, after: controller)
         fields.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView()
         content.addSubview(fields)
@@ -175,6 +189,8 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(adaptiveTriggers.state == .on, forKey: "adaptiveTriggers")
     }
 
+    @objc private func showDualSense() { dualSensePanel.show(attachedTo: window) }
+
     @objc private func saveWindowPreference() {
         UserDefaults.standard.set(windowed.state == .on, forKey: "runInWindow")
     }
@@ -240,6 +256,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
             environment["MAC32_DIRT3_SKIP_STARTUP_VIDEOS"] = skipVideos.state == .on ? "1" : "0"
             environment["MAC32_DIRT3_WINDOW_MODE"] = windowed.state == .on ? "windowed" : "fullscreen"
             environment["MAC32_DIRT3_ADAPTIVE_TRIGGERS"] = adaptiveTriggers.state == .on ? "1" : "0"
+            environment.merge(DualSenseSettings.load().environment, uniquingKeysWith: { _, selection in selection })
             child.environment = environment
             child.currentDirectoryURL = game.deletingLastPathComponent()
             child.standardOutput = output
@@ -256,6 +273,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
             skipVideos.isEnabled = false
             windowed.isEnabled = false
             adaptiveTriggers.isEnabled = false
+            dualSense.isEnabled = false
             status.stringValue = "DiRT 3 is running."
         } catch {
             let failure = error as NSError
@@ -275,6 +293,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         skipVideos.isEnabled = true
         windowed.isEnabled = true
         adaptiveTriggers.isEnabled = true
+        dualSense.isEnabled = true
         if signaled {
             status.stringValue = "DiRT 3 stopped on signal \(code). See the session log."
         } else if code == 78 {
@@ -284,9 +303,3 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         }
     }
 }
-
-let app = NSApplication.shared
-private let launcher = Launcher()
-app.delegate = launcher
-app.setActivationPolicy(.regular)
-app.run()

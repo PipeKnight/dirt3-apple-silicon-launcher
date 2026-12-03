@@ -32,6 +32,10 @@ GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
     "$project/patches/mac32-stadia-rumble.patch"
 GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
     "$project/patches/mac32-language-preferences.patch"
+GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
+    "$project/patches/mac32-dirt3-audio-haptics.patch"
+GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
+    "$project/patches/mac32-dirt3-dualsense-feedback.patch"
 while IFS= read -r -d '' file; do
     cmp -s "$file" "$runtime/${file#"$source/mac32/"}" || {
         printf 'Runtime source differs from the release patches: %s\n' "${file#"$source/mac32/"}" >&2
@@ -72,7 +76,7 @@ cp "$runtime/COPYING" "$runtime/NOTICE" "$runtime/third_party/LICENSE-Steamworks
 cp "$llvm/LICENSE.TXT" "$app/Contents/Resources/LICENSE-LLVM.txt"
 xcrun swiftc -swift-version 6 -target arm64-apple-macos15.0 -O \
     -module-cache-path "$output/swift-cache" \
-    -o "$app/Contents/MacOS/DiRT3Launcher" "$project/launcher/Launcher.swift"
+    -o "$app/Contents/MacOS/DiRT3Launcher" "$project/launcher/Launcher.swift" "$project/launcher/DualSenseSettings.swift"
 
 for library in "$helper/Contents/MacOS/guest/"*.dylib; do
     codesign --force --sign - "$library"

@@ -1,0 +1,388 @@
+diff --git a/Makefile b/Makefile
+index c998dea..b6bd44d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -7,6 +7,7 @@ LDFLAGS = -arch x86_64 -lffi -lcurl -liconv -lz -framework Foundation -framework
+           -Wl,-segaddr,__RESERVE,0x1000 -Wl,-segprot,__RESERVE,rwx,---
+ SRC = src/main.c src/lowmem.c src/cpu.c src/thunks.c src/libc.c src/malloc_zones.c src/format.c src/aio_bridge.c src/media_bridge.c \
+       src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/dirt3_input.m src/dirt3_gamepad.m src/dirt3_window_mode.c src/dirt3_bluetooth_input.m src/legacy.m src/legacy_crypto.c src/cg_thunks.c src/cf_thunks.c src/cf_streams.c src/apple_events.c src/carbon_windows.m src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/dirt3_overlay.m src/dirt3_force_feedback.m src/dirt3_adaptive_triggers.m src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/opencl_bridge.c src/sndmgr.c src/openal.c src/macho.c $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
++SRC += src/dirt3_audio_haptics.c
+ OBJ = $(patsubst patches/%,build/patches/%.o,$(patsubst src/%,build/%.o,$(SRC)))
+ 
+ all: mac32 guest app
+diff --git a/src/audio.c b/src/audio.c
+index d4921a8..483a595 100644
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -8,6 +8,7 @@
+ // The queue's output callback and property listeners are host trampolines that
+ // call the guest functions (on AudioQueue's own thread).
+ #include "thunks.h"
++#include "dirt3_audio_haptics.h"
+ #include <AudioToolbox/AudioToolbox.h>
+ #include <CoreAudio/CoreAudio.h>
+ #include <dlfcn.h>
+@@ -19,7 +20,31 @@
+ enum { B_CAP = 0, B_DATA = 4, B_SIZE = 8, B_USER = 12, B_DCAP = 16, B_DESCS = 20, B_DCOUNT = 24, B_HOST = 28 };
+ #define W(g, off) (*(uint32_t *)G2H((g) + (off)))
+ 
+-struct gqueue { AudioQueueRef q; g32 cb, user, guest; };
++struct gqueue {
++	AudioQueueRef q;
++	g32 cb, user, guest;
++	unsigned haptics_source;
++	struct dirt3_pcm_format haptics_format;
++};
++
++static struct dirt3_pcm_format haptics_format(const AudioStreamBasicDescription *format, bool allow_planar)
++{
++	AudioFormatFlags flags = format->mFormatFlags;
++	enum dirt3_pcm_sample sample = DIRT3_PCM_UNSUPPORTED;
++	if (format->mFormatID != kAudioFormatLinearPCM ||
++	    !(flags & kAudioFormatFlagIsPacked) ||
++	    (flags & kAudioFormatFlagIsBigEndian) ||
++	    (!allow_planar && (flags & kAudioFormatFlagIsNonInterleaved))) {
++		return (struct dirt3_pcm_format){0};
++	}
++	if (flags & kAudioFormatFlagIsFloat) {
++		if (format->mBitsPerChannel == 32) sample = DIRT3_PCM_F32;
++	} else if (flags & kAudioFormatFlagIsSignedInteger) {
++		if (format->mBitsPerChannel == 16) sample = DIRT3_PCM_S16;
++		if (format->mBitsPerChannel == 32) sample = DIRT3_PCM_S32;
++	}
++	return (struct dirt3_pcm_format){sample, format->mChannelsPerFrame, format->mBytesPerFrame};
++}
+ 
+ static AudioQueueBufferRef host_buf(g32 gb)
+ {
+@@ -33,6 +58,12 @@ static void out_cb(void *ud, AudioQueueRef q, AudioQueueBufferRef hb)
+ 	(void)q;
+ 	struct gqueue *gq = ud;
+ 	g32 gb = (g32)(uintptr_t)hb->mUserData;
++	// A completed buffer tracks actual playback, unlike enqueuing a newly
++	// generated buffer that may sit behind earlier audio in the queue.
++	if (gq->haptics_source &&
++	    hb->mAudioDataByteSize <= hb->mAudioDataBytesCapacity)
++		dirt3_audio_haptics_submit(gq->haptics_source, &gq->haptics_format,
++		                          hb->mAudioData, NULL, hb->mAudioDataByteSize);
+ 	static uint32_t n;
+ 	n++;
+ 	if (n % 2000 == 1 || n < 4) LOG("audio: output callback #%u enter (thread %p)\n", n, (void *)pthread_self());
+@@ -49,6 +80,11 @@ static void t_AudioQueueNewOutput(uint32_t *args, struct hres *r)
+ 	OSStatus s = AudioQueueNewOutput(G2H(A(0)), out_cb, gq, A(3) ? hobj_unwrap(A(3)) : NULL,
+ 					 A(4) ? hobj_unwrap(A(4)) : NULL, A(5), &gq->q);
+ 	if (s) { free(gq); RET(s); return; }
++	if (dirt3_audio_haptics_enabled()) {
++		gq->haptics_format = haptics_format(G2H(A(0)), false);
++		if (gq->haptics_format.sample != DIRT3_PCM_UNSUPPORTED)
++			gq->haptics_source = dirt3_audio_haptics_add_source();
++	}
+ 	gq->guest = hobj_wrap(gq->q);
+ 	*(g32 *)G2H(A(6)) = gq->guest;
+ 	LOG("audio: AudioQueueNewOutput %.0f Hz runloop %#x mode %#x flags %#x -> %#x\n",
+@@ -229,6 +265,9 @@ struct unit_listener {
+ };
+ struct gunit {
+ 	AudioUnit u;
++	unsigned haptics_source;
++	bool haptics_planar;
++	struct dirt3_pcm_format haptics_format;
+ 	g32 proc, refcon;		// guest AURenderCallback
+ 	int v1;				// proc is a pre-10.2 AudioUnitInputCallback
+ 	g32 flags, ts, abl;		// guest scratch: flags, AudioTimeStamp (64 bytes), buffer list
+@@ -343,6 +382,21 @@ static OSStatus unit_render(void *ud, AudioUnitRenderActionFlags *flags, const A
+ 		if (src && b->mData) memcpy(b->mData, G2H(src), size);
+ 		b->mDataByteSize = size;
+ 	}
++	if (g->haptics_source && !s && n && !bus) {
++		const AudioBuffer *left = &io->mBuffers[0];
++		const AudioBuffer *right = g->haptics_planar && n >= 2 ? &io->mBuffers[1] : NULL;
++		if ((flags && (*flags & kAudioUnitRenderAction_OutputIsSilence)) || !left->mData ||
++		    (right && !right->mData)) {
++			dirt3_audio_haptics_clear_source(g->haptics_source);
++		} else {
++			size_t bytes = left->mDataByteSize;
++			if (right && right->mDataByteSize < bytes) bytes = right->mDataByteSize;
++			if (bytes / g->haptics_format.bytes_per_frame > frames)
++				bytes = frames * (size_t)g->haptics_format.bytes_per_frame;
++			dirt3_audio_haptics_submit(g->haptics_source, &g->haptics_format,
++			                          left->mData, right ? right->mData : NULL, bytes);
++		}
++	}
+ 	return s;
+ }
+ 
+@@ -499,7 +553,24 @@ static void t_AudioUnitGetPropertyInfo(uint32_t *args, struct hres *r)
+ static OSStatus w_AudioUnitInitialize(AudioUnit u) { return AudioUnitInitialize(u); }
+ static OSStatus w_AudioUnitUninitialize(AudioUnit u) { return AudioUnitUninitialize(u); }
+ static OSStatus w_AudioUnitReset(AudioUnit u, uint32_t scope, uint32_t el) { return AudioUnitReset(u, scope, el); }
+-static OSStatus w_AudioOutputUnitStart(AudioUnit u) { LOG("audio: AudioOutputUnitStart\n"); return AudioOutputUnitStart(u); }
++static OSStatus w_AudioOutputUnitStart(AudioUnit u)
++{
++	if (dirt3_audio_haptics_enabled()) {
++		struct gunit *g = unit_of(u, 0);
++		AudioStreamBasicDescription format;
++		UInt32 size = sizeof format;
++		if (g && !g->haptics_source &&
++		    !AudioUnitGetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, &size) &&
++		    size == sizeof format && format.mBytesPerFrame) {
++			g->haptics_format = haptics_format(&format, true);
++			g->haptics_planar = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
++			if (g->haptics_format.sample != DIRT3_PCM_UNSUPPORTED)
++				g->haptics_source = dirt3_audio_haptics_add_source();
++		}
++	}
++	LOG("audio: AudioOutputUnitStart\n");
++	return AudioOutputUnitStart(u);
++}
+ static OSStatus w_AudioOutputUnitStop(AudioUnit u) { return AudioOutputUnitStop(u); }
+ static OSStatus w_AudioUnitSetParameter(AudioUnit u, uint32_t id, uint32_t scope, uint32_t el, float v, uint32_t off)
+ {
+diff --git a/src/dirt3_audio_haptics.c b/src/dirt3_audio_haptics.c
+new file mode 100644
+index 0000000..490eb0b
+--- /dev/null
++++ b/src/dirt3_audio_haptics.c
+@@ -0,0 +1,149 @@
++#include "dirt3_audio_haptics.h"
++
++#include <math.h>
++#include <stdatomic.h>
++#include <string.h>
++#include <time.h>
++
++enum { RACE_TIMEOUT_MS = 250, SOUND_TIMEOUT_MS = 150, RMS_SAMPLE_LIMIT = 256, SOUND_SOURCES = 64 };
++static float gain;
++static atomic_uint_fast32_t race_tick;
++static atomic_uint source_count;
++static atomic_uint_fast64_t source_levels[SOUND_SOURCES];
++
++static uint32_t monotonic_ms(void)
++{
++#ifdef __APPLE__
++    return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / UINT64_C(1000000));
++#else
++    struct timespec time;
++    clock_gettime(CLOCK_MONOTONIC, &time);
++    return (uint32_t)((uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000);
++#endif
++}
++
++void dirt3_audio_haptics_configure(bool selected, unsigned gain_percent)
++{
++    // Called at runtime initialization, before either producer starts.
++    gain = selected ? (float)(gain_percent > 500 ? 500 : gain_percent) / 100.f : 0.f;
++}
++
++bool dirt3_audio_haptics_enabled(void)
++{
++    return gain > 0;
++}
++
++static bool racing(uint32_t time)
++{
++    uint32_t tick = (uint32_t)atomic_load_explicit(&race_tick, memory_order_relaxed);
++    return tick != 0 && time - tick < RACE_TIMEOUT_MS;
++}
++
++static unsigned sources(void)
++{
++    unsigned count = atomic_load_explicit(&source_count, memory_order_relaxed);
++    return count < SOUND_SOURCES ? count : SOUND_SOURCES;
++}
++
++unsigned dirt3_audio_haptics_add_source(void)
++{
++    if (!dirt3_audio_haptics_enabled()) return 0;
++    unsigned index = atomic_fetch_add_explicit(&source_count, 1, memory_order_relaxed);
++    return index < SOUND_SOURCES ? index + 1 : 0;
++}
++
++void dirt3_audio_haptics_clear_source(unsigned source)
++{
++    if (source != 0 && source <= SOUND_SOURCES)
++        atomic_store_explicit(&source_levels[source - 1], 0, memory_order_relaxed);
++}
++
++void dirt3_audio_haptics_note_race_tick(void)
++{
++    atomic_store_explicit(&race_tick, monotonic_ms(), memory_order_relaxed);
++}
++
++void dirt3_audio_haptics_stop_race(void)
++{
++    atomic_store_explicit(&race_tick, 0, memory_order_relaxed);
++    unsigned count = sources();
++    for (unsigned index = 0; index < count; index++)
++        dirt3_audio_haptics_clear_source(index + 1);
++}
++
++static float sample_unit(const uint8_t *sample, enum dirt3_pcm_sample kind)
++{
++    if (kind == DIRT3_PCM_S16) {
++        int16_t value;
++        memcpy(&value, sample, sizeof value);
++        return (float)value / 32768.f;
++    }
++    if (kind == DIRT3_PCM_S32) {
++        int32_t value;
++        memcpy(&value, sample, sizeof value);
++        return (float)value / 2147483648.f;
++    }
++    float value;
++    memcpy(&value, sample, sizeof value);
++    return isfinite(value) ? fmaxf(-1.f, fminf(1.f, value)) : 0.f;
++}
++
++void dirt3_audio_haptics_submit(unsigned source, const struct dirt3_pcm_format *format,
++                               const void *bytes, const void *second_plane, size_t size)
++{
++    if (source == 0 || source > SOUND_SOURCES || !bytes ||
++        format->sample < DIRT3_PCM_S16 || format->sample > DIRT3_PCM_F32 ||
++        format->channels == 0 || format->channels > 8) return;
++
++    uint32_t time = monotonic_ms();
++    if (!racing(time)) return;
++    uint32_t sample_bytes = format->sample == DIRT3_PCM_S16 ? 2 : 4;
++    uint32_t interleaved_channels = second_plane ? 1 : format->channels;
++    if (format->bytes_per_frame != sample_bytes * interleaved_channels) return;
++    size_t frames = size / format->bytes_per_frame;
++    if (frames == 0) return;
++
++    // Sample bounded, evenly spaced points in a completed output buffer. This
++    // callback may be real-time, so it only reads PCM and publishes one atomic.
++    size_t stride = 1 + (frames - 1) / RMS_SAMPLE_LIMIT;
++    float squares[2] = {0, 0};
++    unsigned count = 0;
++    const uint8_t *right = second_plane ? second_plane :
++        (const uint8_t *)bytes + (format->channels > 1 ? sample_bytes : 0);
++    for (size_t frame = 0; frame < frames; frame += stride) {
++        size_t offset = frame * format->bytes_per_frame;
++        float left_sample = sample_unit((const uint8_t *)bytes + offset, format->sample);
++        float right_sample = sample_unit(right + offset, format->sample);
++        squares[0] += left_sample * left_sample;
++        squares[1] += right_sample * right_sample;
++        count++;
++    }
++    uint64_t levels = (uint64_t)time << 32;
++    for (unsigned side = 0; side < 2; side++) {
++        float rms = sqrtf(squares[side] / (float)count);
++        levels |= (uint64_t)roundf(rms * 65535.f) << (16 * side);
++    }
++    atomic_store_explicit(&source_levels[source - 1], levels, memory_order_relaxed);
++}
++
++bool dirt3_audio_haptics_levels(float levels[2])
++{
++    if (!dirt3_audio_haptics_enabled()) return false;
++    uint32_t time = monotonic_ms();
++    if (!racing(time)) return false;
++    float squares[2] = {0, 0};
++    unsigned count = sources();
++    for (unsigned index = 0; index < count; index++) {
++        uint64_t sample = atomic_load_explicit(&source_levels[index], memory_order_relaxed);
++        uint32_t recorded = (uint32_t)(sample >> 32);
++        if (recorded == 0 || time - recorded >= SOUND_TIMEOUT_MS) continue;
++
++        for (unsigned side = 0; side < 2; side++) {
++            float rms = (float)((sample >> (16 * side)) & 0xffffu) / 65535.f;
++            squares[side] += rms * rms;
++        }
++    }
++    for (unsigned side = 0; side < 2; side++)
++        levels[side] = fminf(1.f, fmaxf(0.f, (sqrtf(squares[side]) - 0.008f) * 2.f * gain));
++    return levels[0] > 0 || levels[1] > 0;
++}
+diff --git a/src/dirt3_audio_haptics.h b/src/dirt3_audio_haptics.h
+new file mode 100644
+index 0000000..05d2a42
+--- /dev/null
++++ b/src/dirt3_audio_haptics.h
+@@ -0,0 +1,31 @@
++#ifndef DIRT3_AUDIO_HAPTICS_H
++#define DIRT3_AUDIO_HAPTICS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum dirt3_pcm_sample {
++    DIRT3_PCM_UNSUPPORTED,
++    DIRT3_PCM_S16,
++    DIRT3_PCM_S32,
++    DIRT3_PCM_F32,
++};
++
++struct dirt3_pcm_format {
++    enum dirt3_pcm_sample sample;
++    uint32_t channels;
++    uint32_t bytes_per_frame;
++};
++
++void dirt3_audio_haptics_configure(bool selected, unsigned gain_percent);
++bool dirt3_audio_haptics_enabled(void);
++void dirt3_audio_haptics_note_race_tick(void);
++void dirt3_audio_haptics_stop_race(void);
++unsigned dirt3_audio_haptics_add_source(void);
++void dirt3_audio_haptics_clear_source(unsigned source);
++void dirt3_audio_haptics_submit(unsigned source, const struct dirt3_pcm_format *format,
++                               const void *bytes, const void *second_plane, size_t size);
++bool dirt3_audio_haptics_levels(float levels[2]);
++
++#endif
+diff --git a/src/dirt3_force_feedback.m b/src/dirt3_force_feedback.m
+index 8576480..35b0920 100644
+--- a/src/dirt3_force_feedback.m
++++ b/src/dirt3_force_feedback.m
+@@ -11,6 +11,7 @@
+ #include <time.h>
+ #include "thunks.h"
+ #include "dirt3_gamepad.h"
++#include "dirt3_audio_haptics.h"
+ 
+ extern int dirt3_version_patch_active(void);
+ extern void dirt3_adaptive_triggers_reset_idle_device(void);
+@@ -333,6 +334,7 @@ static void update_motors(void)
+         float strength[feedback_kind_count][2] = {0};
+         float terminal_gain[feedback_kind_count] = {0};
+         bool present[feedback_kind_count] = {0};
++        bool terminal_active;
+         IOHIDDeviceRef stadia = NULL;
+         os_unfair_lock_lock(&state_lock);
+         for (size_t i = 0; i < max_devices; ++i) {
+@@ -355,7 +357,8 @@ static void update_motors(void)
+                 *level = fmaxf(*level, effect->strength * effect->gain * device->gain);
+             }
+         }
+-        if (time < terminal_until) {
++        terminal_active = time < terminal_until;
++        if (terminal_active) {
+             float elapsed = (float)fmax(0, time - terminal_since);
+             float shake = 0.245f + 0.64f * expf(-2.7f * elapsed);
+             for (enum feedback_kind kind = dualsense_feedback; kind < feedback_kind_count; ++kind) {
+@@ -381,7 +384,11 @@ static void update_motors(void)
+             return;
+         }
+ 
+-        const float *dualsense = strength[dualsense_feedback];
++        float *dualsense = strength[dualsense_feedback];
++        if (present[dualsense_feedback] && !terminal_active &&
++            dualsense[0] == 0 && dualsense[1] == 0 && NSApp.isActive) {
++            dirt3_audio_haptics_levels(dualsense);
++        }
+         static bool traced_output;
+         static double trace_at;
+         bool rumbling = dualsense[0] > 0 || dualsense[1] > 0;
+@@ -692,6 +699,12 @@ static struct hfn feedback[] = {
+ 
+ void thunks_dirt3_force_feedback_init(void)
+ {
++    const char *mode = getenv("MAC32_DIRT3_HANDLE_FEEDBACK");
++    const char *level = getenv("MAC32_DIRT3_AUDIO_HAPTICS_GAIN");
++    char *end = NULL;
++    long percent = level ? strtol(level, &end, 10) : 100;
++    if (level && (end == level || *end != '\0' || percent < 0 || percent > 500)) percent = 100;
++    dirt3_audio_haptics_configure(mode && strcmp(mode, "audio") == 0, (unsigned)percent);
+     trace_only = getenv("MAC32_DUALSENSE_FF_TRACE_ONLY") != NULL;
+     trace_enabled = trace_only || getenv("MAC32_TRACE_DUALSENSE_FF") != NULL || getenv("MAC32_TRACE_DIRT3_FF") != NULL;
+     REGISTER(feedback);

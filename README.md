@@ -58,6 +58,12 @@ Set **Damage** to **Full** and **ABS** to **Off** in the game to make these effe
 
 During a terminal-damage slow-motion sequence, the handle actuators sustain a vibration that fades from the initial impact. It follows the game's vibration setting, including **Off**.
 
+Open **DualSense Settings** to choose the DiRT 3 or Forza-style response independently for brake resistance, brake lockup and gear changes. **DiRT 3 Defaults** restores the original behavior. **Forza-style Preset** selects the alternative responses and lights. Turn on **Enable Adaptive Triggers** before playing to use the trigger effects. Changes apply on the next launch.
+
+**Test Triggers** previews each selected response on a connected DualSense without opening the game. With multiple controllers connected, select the trigger output by device and transport. The preview uses a simulated pedal and gear sequence. **Copy Profile** and **Paste Profile** share the effect settings without including the device or telemetry destination.
+
+The extra effects include a mid-travel brake stop, handbrake boost, a light throttle curve, idle and wheelspin pulses, and shift and lockup LEDs. The shift point uses the game's RPM ceiling when the installed build supplies a matching serializer. Wheelspin is estimated from wheel speeds. **Game vibration + audio** adds a vibration based on the game's stereo audio level between the game's own effects. **Forward telemetry to** optionally sends the original 152-byte DiRT 3 motion packets to an IPv4 or IPv6 address and UDP port.
+
 ## Troubleshooting
 
 After a Steam game-language change, DiRT 3 may ask you to quit and relaunch once. Click **Quit**, then press **Play** in DiRT 3 Launcher again to use the saved language.
@@ -108,6 +114,8 @@ git -C "$runtime" apply "$PWD/patches/mac32-modern-gamepads.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-gpu-frame-time.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-stadia-rumble.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-language-preferences.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-haptics.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-dirt3-dualsense-feedback.patch"
 LLVM="$llvm" "$runtime/tools/get-llvm.sh"
 
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
@@ -123,6 +131,15 @@ The packaging script creates the app, DMG, corresponding source archive and `SHA
 <summary>Run the runtime tests</summary>
 
 Run the tests from a logged-in macOS session so the OpenGL fixture can create a graphics context.
+
+The DualSense fixture replays synthetic motion data and checks mixed trigger modes, stale data and USB/Bluetooth report encoding. It can run without the game or controller.
+
+```sh
+clang -I "$runtime/src" tests/dualsense_feedback.m "$runtime/src/dirt3_trigger_model.c" \
+  "$runtime/src/dirt3_audio_haptics.c" -framework Foundation -framework AppKit \
+  -framework IOKit -lz -o "$build_dir/dualsense-feedback"
+"$build_dir/dualsense-feedback"
+```
 
 ```sh
 "$runtime/mac32" --selftest "$runtime/guest/selftest.dylib"
