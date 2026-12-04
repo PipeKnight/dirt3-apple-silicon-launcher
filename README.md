@@ -58,7 +58,7 @@ Set **Damage** to **Full** and **ABS** to **Off** in the game to make these effe
 
 During a terminal-damage slow-motion sequence, the handle actuators sustain a vibration that fades from the initial impact. It follows the game's vibration setting, including **Off**.
 
-Open **DualSense Settings** to choose the DiRT 3 or Forza-style response independently for brake resistance, brake lockup and gear changes. **DiRT 3 Defaults** restores the original behavior. **Forza-style Preset** selects the alternative responses and lights. Turn on **Enable Adaptive Triggers** before playing to use the trigger effects. Changes apply on the next launch.
+Open **DualSense Settings** to choose the DiRT 3 or Forza-style response independently for brake resistance, brake lockup and gear changes. **DiRT 3 Defaults** restores the feedback from v0.5.2 and keeps your saved **Enable Adaptive Triggers** choice. **Forza-style Preset** selects the alternative responses and lights. Turn on **Enable Adaptive Triggers** before playing to use the trigger effects. Changes apply on the next launch.
 
 **Test Triggers** previews each selected response on a connected DualSense without opening the game. With multiple controllers connected, select the trigger output by device and transport. The preview uses a simulated pedal and gear sequence. **Copy Profile** and **Paste Profile** share the effect settings without including the device or telemetry destination.
 
