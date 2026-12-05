@@ -1,0 +1,63 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "PipeKnight/dirt3-apple-silicon-launcher",
+  "system": {
+    "macos": { "version": "15" }
+  },
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your 32-bit Mac copy of DiRT 3 Complete Edition",
+      "help": "Drop the game’s .app here, or choose the folder containing it. For Steam, leave Dirt3Data next to the game and keep Steam open when playing.",
+      "formats": [{ "type": "folder" }]
+    }
+  ],
+  "prepare": {
+    "program": ["DiRT 3 Launcher.app/Contents/MacOS/DiRT3Launcher"],
+    "args": ["--validate-game={input:game}"]
+  },
+  "start": {
+    "program": ["DiRT 3 Launcher.app/Contents/MacOS/DiRT3Launcher"],
+    "args": ["--game={input:game}"]
+  },
+  "settings": [
+    {
+      "id": "window_mode",
+      "label": "Display Mode",
+      "in": "args",
+      "choices": [
+        { "label": "Use DiRT 3 Launcher preference", "args": [] },
+        { "label": "Full screen", "args": ["--fullscreen"] },
+        { "label": "Windowed", "args": ["--windowed"] }
+      ]
+    },
+    {
+      "id": "startup_videos",
+      "label": "Startup Videos",
+      "in": "args",
+      "choices": [
+        { "label": "Use DiRT 3 Launcher preference", "args": [] },
+        { "label": "Skip", "args": ["--skip-videos"] },
+        { "label": "Play", "args": ["--play-videos"] }
+      ]
+    },
+    {
+      "id": "adaptive_triggers",
+      "label": "DualSense Adaptive Triggers",
+      "help": "The feedback styles and strengths are set in DiRT 3 Launcher.",
+      "in": "args",
+      "choices": [
+        { "label": "Use DiRT 3 Launcher preference", "args": [] },
+        { "label": "On", "args": ["--adaptive-triggers"] },
+        { "label": "Off", "args": ["--no-adaptive-triggers"] }
+      ]
+    }
+  ],
+  "exit_codes": {
+    "66": "Your 32-bit Mac copy could not be found. Select it again in Easy Setup.",
+    "69": "Open Steam and sign in, then click Play again.",
+    "78": "This build of the 32-bit Mac game is not supported. See the supported editions in the project README."
+  }
+}

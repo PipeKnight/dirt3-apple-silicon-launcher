@@ -44,7 +44,7 @@ while IFS= read -r -d '' file; do
 done < <(find "$source/mac32" -type f -print0)
 cp -R "$project/launcher" "$project/patches" "$project/tests" "$source/project/"
 cp "$project/README.md" "$project/PORTING-GUIDE.md" "$project/findings.md" "$project/PERFORMANCE.md" "$project/LICENSE" "$project/probe.py" \
-    "$project/Play DiRT 3.command" "$source/project/"
+    "$project/Play DiRT 3.command" "$project/recomplauncher.json" "$source/project/"
 if [[ "$(git -C "$llvm" rev-parse HEAD)" != "$(git -C "$llvm" rev-parse llvmorg-17.0.6^{commit})" ||
       -n "$(git -C "$llvm" status --porcelain)" ]]; then
     printf 'Use a clean llvmorg-17.0.6 checkout from the mac32 build instructions.\n' >&2
@@ -85,6 +85,13 @@ codesign --force --sign - --options runtime --entitlements "$project/launcher/ru
 codesign --force --sign - --options runtime "$app"
 codesign --verify --deep --strict "$app"
 
+recomp_stage="$output/recomplauncher"
+mkdir -p "$recomp_stage"
+ditto "$app" "$recomp_stage/DiRT 3 Launcher.app"
+cp "$project/recomplauncher.json" "$recomp_stage/"
+recomp_archive="$output/DiRT-3-Launcher-macOS-arm64.zip"
+ditto -c -k --sequesterRsrc "$recomp_stage" "$recomp_archive"
+
 ln -s /Applications "$stage/Applications"
 image="$output/DiRT-3-Launcher-macOS-arm64.dmg"
 hdiutil create -srcfolder "$stage" -volname 'DiRT 3 Launcher' -format UDZO "$image"
@@ -92,6 +99,8 @@ hdiutil verify -quiet "$image"
 
 (
     cd "$output"
-    shasum -a 256 'DiRT-3-Launcher-macOS-arm64.dmg' 'DiRT-3-Launcher-source.tar.gz' > SHA256SUMS
+    shasum -a 256 'DiRT-3-Launcher-macOS-arm64.dmg' 'DiRT-3-Launcher-macOS-arm64.zip' \
+        'DiRT-3-Launcher-source.tar.gz' > SHA256SUMS
 )
-printf '\nApplication: %s\nDisk image: %s\nSource archive: %s\n' "$app" "$image" "$output/DiRT-3-Launcher-source.tar.gz"
+printf '\nApplication: %s\nDisk image: %s\nRecompLauncher archive: %s\nSource archive: %s\n' \
+    "$app" "$image" "$recomp_archive" "$output/DiRT-3-Launcher-source.tar.gz"

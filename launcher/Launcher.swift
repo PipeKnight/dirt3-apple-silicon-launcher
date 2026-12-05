@@ -8,14 +8,18 @@ private let steamIdentifier = "com.valvesoftware.steam"
 private let steamGameDirectory = "Library/Application Support/Steam/steamapps/common/DiRT 3 Complete Edition"
 
 private enum LaunchError: LocalizedError {
-    case wrongApp, missingSteam, missingRuntime, logCreation
+    case wrongApp, ambiguousFolder, missingSteam, missingRuntime, activeSession, logCreation
+    case invalidOption(String)
 
     var errorDescription: String? {
         switch self {
         case .wrongApp: "Choose the 32-bit DiRT 3 Complete Edition Mac application (.app)."
+        case .ambiguousFolder: "This folder contains several DiRT 3 apps. Select one app or its own folder."
         case .missingSteam: "Open Steam and sign in, then click Play again."
         case .missingRuntime: "The compatibility runtime is missing. Replace this launcher with a complete copy."
+        case .activeSession: "A compatibility session is already running. Quit it before starting DiRT 3."
         case .logCreation: "The launcher could not create its session log."
+        case .invalidOption(let option): "Unrecognized launch option: \(option)"
         }
     }
 }
@@ -37,15 +41,138 @@ private func isSteamGame(_ game: URL) -> Bool {
     )
 }
 
+private func selectedGame(at path: String) throws -> URL {
+    guard !path.isEmpty else { throw LaunchError.wrongApp }
+    let candidate = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+    if candidate.pathExtension.lowercased() == "app" {
+        return try verifiedGame(at: candidate)
+    }
+
+    guard let contents = try? FileManager.default.contentsOfDirectory(
+        at: candidate, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+    ) else {
+        throw LaunchError.wrongApp
+    }
+    let games = Set(contents.lazy.filter { $0.pathExtension.lowercased() == "app" }
+        .compactMap { try? verifiedGame(at: $0) })
+    guard games.count <= 1 else { throw LaunchError.ambiguousFolder }
+    guard let game = games.first else { throw LaunchError.wrongApp }
+    return game
+}
+
+private struct LaunchOptions {
+    var windowed: Bool
+    var skipVideos: Bool
+    var adaptiveTriggers: Bool
+
+    static func saved() -> Self {
+        let defaults = UserDefaults.standard
+        defaults.register(defaults: ["skipStartupVideos": true])
+        return Self(windowed: defaults.bool(forKey: "runInWindow"),
+                    skipVideos: defaults.bool(forKey: "skipStartupVideos"),
+                    adaptiveTriggers: defaults.bool(forKey: "adaptiveTriggers"))
+    }
+
+    mutating func apply(_ argument: String) throws {
+        switch argument {
+        case "--windowed": windowed = true
+        case "--fullscreen": windowed = false
+        case "--skip-videos": skipVideos = true
+        case "--play-videos": skipVideos = false
+        case "--adaptive-triggers": adaptiveTriggers = true
+        case "--no-adaptive-triggers": adaptiveTriggers = false
+        default: throw LaunchError.invalidOption(argument)
+        }
+    }
+}
+
+private func gameProcess(for game: URL, options: LaunchOptions) throws -> Process {
+    if isSteamGame(game), NSRunningApplication.runningApplications(withBundleIdentifier: steamIdentifier).isEmpty {
+        throw LaunchError.missingSteam
+    }
+    let runtime = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Mac32.app/Contents/MacOS/mac32")
+    guard FileManager.default.isExecutableFile(atPath: runtime.path) else { throw LaunchError.missingRuntime }
+
+    let child = Process()
+    child.executableURL = runtime
+    child.arguments = ["-v", game.path]
+    var environment = ProcessInfo.processInfo.environment
+    environment["MAC32_DIRT3_DIRECT"] = "1"
+    environment["MAC32_DIRT3_SKIP_STARTUP_VIDEOS"] = options.skipVideos ? "1" : "0"
+    environment["MAC32_DIRT3_WINDOW_MODE"] = options.windowed ? "windowed" : "fullscreen"
+    environment["MAC32_DIRT3_ADAPTIVE_TRIGGERS"] = options.adaptiveTriggers ? "1" : "0"
+    environment.merge(DualSenseSettings.load().environment, uniquingKeysWith: { _, selection in selection })
+    child.environment = environment
+    child.currentDirectoryURL = game.deletingLastPathComponent()
+    return child
+}
+
+private func launchFailure(_ error: Error) -> String {
+    let failure = error as NSError
+    let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+    if [failure, underlying].compactMap({ $0 }).contains(where: { $0.domain == NSPOSIXErrorDomain && $0.code == 86 }) {
+        return "Rosetta is required to run the compatibility runtime."
+    }
+    return error.localizedDescription
+}
+
 @MainActor
 @main
 private final class Launcher: NSObject, NSApplicationDelegate {
     static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if let command = arguments.first {
+            if command.hasPrefix("--validate-game=") {
+                exit(validateSelection(path: String(command.dropFirst("--validate-game=".count))))
+            }
+            if command.hasPrefix("--game=") {
+                exit(playDirectly(path: String(command.dropFirst("--game=".count)), options: arguments.dropFirst()))
+            }
+        }
         let application = NSApplication.shared
         let launcher = Launcher()
         application.delegate = launcher
         application.setActivationPolicy(.regular)
         withExtendedLifetime(launcher) { application.run() }
+    }
+
+    private static func validateSelection(path: String) -> Int32 {
+        do {
+            _ = try selectedGame(at: path)
+            print("progress 1 Found the 32-bit Mac application.")
+            return 0
+        } catch {
+            writeError("wrong-input game \(error.localizedDescription)")
+            return 66
+        }
+    }
+
+    private static func playDirectly(path: String, options: ArraySlice<String>) -> Int32 {
+        do {
+            var launchOptions = LaunchOptions.saved()
+            for option in options { try launchOptions.apply(option) }
+            let game = try selectedGame(at: path)
+            if let active = NSRunningApplication.runningApplications(withBundleIdentifier: runtimeIdentifier).first {
+                active.activate()
+                throw LaunchError.activeSession
+            }
+            let child = try gameProcess(for: game, options: launchOptions)
+            try child.run()
+            child.waitUntilExit()
+            return child.terminationReason == .uncaughtSignal
+                ? 128 + child.terminationStatus : child.terminationStatus
+        } catch {
+            writeError(launchFailure(error))
+            switch error {
+            case LaunchError.wrongApp, LaunchError.ambiguousFolder: return 66
+            case LaunchError.missingSteam: return 69
+            default: return 1
+            }
+        }
+    }
+
+    private static func writeError(_ message: String) {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
     private let window = NSWindow(
@@ -93,10 +220,10 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         adaptiveTriggers.target = self
         adaptiveTriggers.action = #selector(saveAdaptiveTriggerPreference)
         adaptiveTriggers.toolTip = "L2 pulses when the front wheels approach lockup under hard braking. R2 pulses on shifts and stiffens with engine damage. Handle vibration follows the game's settings."
-        UserDefaults.standard.register(defaults: ["skipStartupVideos": true])
-        skipVideos.state = UserDefaults.standard.bool(forKey: "skipStartupVideos") ? .on : .off
-        windowed.state = UserDefaults.standard.bool(forKey: "runInWindow") ? .on : .off
-        adaptiveTriggers.state = UserDefaults.standard.bool(forKey: "adaptiveTriggers") ? .on : .off
+        let options = LaunchOptions.saved()
+        skipVideos.state = options.skipVideos ? .on : .off
+        windowed.state = options.windowed ? .on : .off
+        adaptiveTriggers.state = options.adaptiveTriggers ? .on : .off
         play.keyEquivalent = "\r"
         lastLog = latestSessionLog()
         logs.isEnabled = lastLog != nil
@@ -232,11 +359,9 @@ private final class Launcher: NSObject, NSApplicationDelegate {
         }
         do {
             let game = try verifiedGame(at: game)
-            if isSteamGame(game), NSRunningApplication.runningApplications(withBundleIdentifier: steamIdentifier).isEmpty {
-                throw LaunchError.missingSteam
-            }
-            let runtime = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Mac32.app/Contents/MacOS/mac32")
-            guard FileManager.default.isExecutableFile(atPath: runtime.path) else { throw LaunchError.missingRuntime }
+            let options = LaunchOptions(windowed: windowed.state == .on, skipVideos: skipVideos.state == .on,
+                                        adaptiveTriggers: adaptiveTriggers.state == .on)
+            let child = try gameProcess(for: game, options: options)
             let directory = try logsDirectory()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let log = directory.appendingPathComponent("\(UUID().uuidString).log")
@@ -248,17 +373,6 @@ private final class Launcher: NSObject, NSApplicationDelegate {
             let output = try FileHandle(forWritingTo: log)
             defer { try? output.close() }
 
-            let child = Process()
-            child.executableURL = runtime
-            child.arguments = ["-v", game.path]
-            var environment = ProcessInfo.processInfo.environment
-            environment["MAC32_DIRT3_DIRECT"] = "1"
-            environment["MAC32_DIRT3_SKIP_STARTUP_VIDEOS"] = skipVideos.state == .on ? "1" : "0"
-            environment["MAC32_DIRT3_WINDOW_MODE"] = windowed.state == .on ? "windowed" : "fullscreen"
-            environment["MAC32_DIRT3_ADAPTIVE_TRIGGERS"] = adaptiveTriggers.state == .on ? "1" : "0"
-            environment.merge(DualSenseSettings.load().environment, uniquingKeysWith: { _, selection in selection })
-            child.environment = environment
-            child.currentDirectoryURL = game.deletingLastPathComponent()
             child.standardOutput = output
             child.standardError = output
             child.terminationHandler = { [weak self] child in
@@ -276,13 +390,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
             dualSense.isEnabled = false
             status.stringValue = "DiRT 3 is running."
         } catch {
-            let failure = error as NSError
-            let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError
-            if [failure, underlying].compactMap({ $0 }).contains(where: { $0.domain == NSPOSIXErrorDomain && $0.code == 86 }) {
-                status.stringValue = "Rosetta is required to run the compatibility runtime."
-            } else {
-                status.stringValue = error.localizedDescription
-            }
+            status.stringValue = launchFailure(error)
         }
     }
 

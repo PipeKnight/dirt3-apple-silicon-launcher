@@ -28,6 +28,12 @@ Keep the Steam installation's `Dirt3Data` folder beside the Mac app. The `dirt3_
 
 The GitHub download is ad-hoc signed. If macOS says it cannot verify the developer when you first open the launcher, use **System Settings → Privacy & Security → Open Anyway** for this app. [Apple's instructions](https://support.apple.com/en-us/102445)
 
+### Play from RecompLauncher
+
+Use the macOS ZIP release with RecompLauncher. In **Easy Setup**, drop your existing `DiRT 3 Complete Edition.app` or choose the folder containing it. Setup checks that it is the 32-bit Mac game. **Play** then starts the game directly. For the Steam edition, keep Steam open and signed in.
+
+In the game's RecompLauncher settings you can choose the display mode, skip or play startup videos, and enable or disable DualSense adaptive triggers. The default choices use your existing DiRT 3 Launcher preferences. The game continues to use its usual macOS save location.
+
 ## Graphics and startup videos
 
 Change render resolution, VSync, multisampling (MSAA) and other graphics settings in **Options → Graphics Options** in the game. On Retina displays, the launcher includes compatible scaled modes and keeps the original 640 × 480 setting selectable. The game uses the desktop refresh rate. To change it, select a rate in **System Settings → Displays** before launching. [Feral's graphics guide](https://www.feralinteractive.com/en/readmes/dirt3/latest/steam/)
@@ -125,7 +131,7 @@ LLVM="$llvm" make -C "$runtime" -j6 app
 launcher/package.sh "$runtime" "$llvm"
 ```
 
-The packaging script creates the app, DMG, corresponding source archive and `SHA256SUMS` under `local/`. The source archive includes the patched mac32 tree, the LLVM sources used by the guest libraries and the launcher source under `project/launcher/`.
+The packaging script creates the app, standalone DMG, RecompLauncher ZIP, corresponding source archive and `SHA256SUMS` under `local/`. The ZIP contains the signed app and `recomplauncher.json` at its root. The source archive includes the patched mac32 tree, the LLVM sources used by the guest libraries and the launcher source under `project/launcher/`.
 
 <details>
 <summary>Run the runtime tests</summary>
