@@ -1,0 +1,258 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -8,6 +8,7 @@
+ SRC = src/main.c src/lowmem.c src/cpu.c src/thunks.c src/libc.c src/malloc_zones.c src/format.c src/aio_bridge.c src/media_bridge.c \
+       src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/dirt3_input.m src/dirt3_gamepad.m src/dirt3_window_mode.c src/dirt3_bluetooth_input.m src/legacy.m src/legacy_crypto.c src/cg_thunks.c src/cf_thunks.c src/cf_streams.c src/apple_events.c src/carbon_windows.m src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/dirt3_overlay.m src/dirt3_force_feedback.m src/dirt3_adaptive_triggers.m src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/opencl_bridge.c src/sndmgr.c src/openal.c src/macho.c $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
+ SRC += src/dirt3_audio_haptics.c src/dirt3_trigger_model.c
++SRC += src/dirt3_steam_saves.m
+ OBJ = $(patsubst patches/%,build/patches/%.o,$(patsubst src/%,build/%.o,$(SRC)))
+ 
+ all: mac32 guest app
+diff --git a/src/steam.c b/src/steam.c
+--- a/src/steam.c
++++ b/src/steam.c
+@@ -547,6 +547,7 @@
+ static void steam_method(struct hfn *h, uint32_t *args, struct hres *r)
+ {
+ 	const struct smethod *m = h->ctx;
++	if (dirt3_steam_saves(h->name, m->name, args, r)) return;
+ 	if (strchr(m->sig, 'X') && !strstr(h->name, "SteamMatchMakingServers"))
+ 		die("Steam method %s is not bridged yet (signature %s)", h->name, m->sig);
+ 	void *self = hobj_unwrap(args[0]);
+diff --git a/src/steam.h b/src/steam.h
+--- a/src/steam.h
++++ b/src/steam.h
+@@ -15,3 +15,4 @@
+ 	const struct smethod *m;	// JSON order; slots are found at runtime
+ };
+ extern const struct siface steam_ifaces[];
++int dirt3_steam_saves(const char *interface, const char *method, uint32_t *args, struct hres *r);
+diff --git a/src/dirt3_steam_saves.m b/src/dirt3_steam_saves.m
+new file mode 100644
+--- /dev/null
++++ b/src/dirt3_steam_saves.m
+@@ -0,0 +1,223 @@
++#import <Foundation/Foundation.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sysexits.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "steam.h"
++
++static const int32_t save_limit = 64 * 1024 * 1024;
++static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
++static BOOL storage_ready = NO;
++
++static BOOL valid_name(NSString *name)
++{
++	if (name.length == 0 || name.length > 200 || [name hasPrefix:@"."])
++		return NO;
++	NSCharacterSet *invalid = [[NSCharacterSet
++		characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 @#-_."] invertedSet];
++	return [name rangeOfCharacterFromSet:invalid].location == NSNotFound;
++}
++
++static void save_error(const char *message)
++{
++	fprintf(stderr, "[dirt3-saves] %s\n", message);
++	exit(EX_IOERR);
++}
++
++// The host object is RemoteStorage012, the same interface the game requested.
++// Only these three read-only methods are used to import from the signed-in account.
++static void import_steam_saves(void *steam, NSString *root)
++{
++	enum { FileRead = 1, GetFileCount = 15, GetFileNameAndSize = 16 };
++	void **methods = *(void ***)steam;
++	int32_t (*file_count)(void *) = methods[GetFileCount];
++	const char *(*file_name)(void *, int32_t, int32_t *) = methods[GetFileNameAndSize];
++	int32_t (*file_read)(void *, const char *, void *, int32_t) = methods[FileRead];
++	int32_t count = file_count(steam);
++	if (count <= 0 || count > 4096)
++		save_error("No usable DiRT 3 saves were found for the signed-in Steam account. Check Steam Cloud sync or select backed-up saves to start a new profile.");
++
++	NSFileManager *files = [NSFileManager defaultManager];
++	NSString *template = [[root stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".steam-import.XXXXXX"];
++	char *temporary = strdup(template.fileSystemRepresentation);
++	if (!temporary || !mkdtemp(temporary))
++		save_error("Could not create a temporary folder for Steam save import.");
++	NSString *staging = [files stringWithFileSystemRepresentation:temporary length:strlen(temporary)];
++	free(temporary);
++
++	NSMutableSet<NSString *> *names = [NSMutableSet set];
++	BOOL complete = YES;
++	int64_t total = 0;
++	for (int32_t index = 0; index < count; ++index) {
++		int32_t size = -1;
++		const char *name = file_name(steam, index, &size);
++		NSString *normalized = name ? [NSString stringWithUTF8String:name].lowercaseString : nil;
++		total += size;
++		if (!normalized || !valid_name(normalized) || [names containsObject:normalized] ||
++		    size < 0 || total > save_limit) {
++			complete = NO;
++			break;
++		}
++		[names addObject:normalized];
++		NSMutableData *contents = [NSMutableData dataWithLength:(NSUInteger)size];
++		NSString *destination = [staging stringByAppendingPathComponent:normalized];
++		if ((size && file_read(steam, name, contents.mutableBytes, size) != size) ||
++		    ![contents writeToFile:destination options:NSDataWritingWithoutOverwriting error:NULL]) {
++			complete = NO;
++			break;
++		}
++	}
++
++	// Publish only a complete import, and only if there are still no backed-up saves.
++	if (complete && file_count(steam) == count) {
++		if (rmdir(root.fileSystemRepresentation) == 0 || errno == ENOENT) {
++			if (renamex_np(staging.fileSystemRepresentation, root.fileSystemRepresentation, RENAME_EXCL) == 0) {
++				fprintf(stderr, "[dirt3-saves] Imported %d files from Steam Cloud storage.\n", count);
++				return;
++			}
++		}
++	}
++	[files removeItemAtPath:staging error:NULL];
++	save_error("Steam save import did not finish. Check Steam Cloud sync and the RecompLauncher data folder, then try again.");
++}
++
++static void prepare_storage(void *steam, NSString *root)
++{
++	NSFileManager *files = [NSFileManager defaultManager];
++	struct stat st;
++	if (lstat(root.fileSystemRepresentation, &st) == 0) {
++		if (!S_ISDIR(st.st_mode))
++			save_error("The Steam backups path must be a directory.");
++	} else if (errno != ENOENT ||
++	           ![files createDirectoryAtPath:root withIntermediateDirectories:NO
++	                              attributes:@{NSFilePosixPermissions: @0700} error:NULL]) {
++		save_error("Could not create the Steam backups folder.");
++	}
++	NSArray *contents = [files contentsOfDirectoryAtPath:root error:NULL];
++	if (!contents)
++		save_error("Could not open the Steam backups folder.");
++	if (getenv("MAC32_DIRT3_IMPORT_STEAM_SAVES") && contents.count == 0)
++		import_steam_saves(steam, root);
++	storage_ready = YES;
++}
++
++static NSArray<NSString *> *save_names(NSString *root)
++{
++	NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:NULL];
++	NSMutableArray<NSString *> *files = [NSMutableArray array];
++	for (NSString *name in names) {
++		struct stat st;
++		if (!valid_name(name))
++			continue;
++		NSString *path = [root stringByAppendingPathComponent:name];
++		if (lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode))
++			[files addObject:name];
++	}
++	return [files sortedArrayUsingSelector:@selector(compare:)];
++}
++
++static g32 guest_save_name(NSString *name)
++{
++	static __thread g32 buffer;
++	if (!buffer) buffer = gmalloc(201);
++	snprintf(G2H(buffer), 201, "%s", name.UTF8String);
++	return buffer;
++}
++
++static void local_storage(NSString *root, const char *method, uint32_t *args, struct hres *r)
++{
++	if (!strcmp(method, "GetQuota")) {
++		if (args[1]) *(int32_t *)G2H(args[1]) = save_limit;
++		if (args[2]) *(int32_t *)G2H(args[2]) = save_limit;
++		r->rax = 1;
++		return;
++	}
++	if (!strcmp(method, "GetFileCount") || !strcmp(method, "GetFileNameAndSize")) {
++		NSArray<NSString *> *names = save_names(root);
++		if (!strcmp(method, "GetFileCount")) {
++			r->rax = names.count;
++		} else if (args[1] < names.count) {
++			NSString *name = names[args[1]];
++			NSString *path = [root stringByAppendingPathComponent:name];
++			struct stat st;
++			if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode))
++				return;
++			if (args[2]) *(int32_t *)G2H(args[2]) = (int32_t)st.st_size;
++			r->rax = guest_save_name(name);
++		}
++		return;
++	}
++	if (strstr(method, "CloudEnabled"))
++		return;
++	BOOL read = !strcmp(method, "FileRead");
++	BOOL write = !strcmp(method, "FileWrite");
++	BOOL remove = !strcmp(method, "FileDelete");
++	BOOL exists = !strcmp(method, "FileExists") || !strcmp(method, "FilePersisted");
++	BOOL size = !strcmp(method, "GetFileSize");
++	BOOL time = !strcmp(method, "GetFileTimestamp");
++	if (!read && !write && !remove && !exists && !size && !time) {
++		if (!strcmp(method, "SetSyncPlatforms")) r->rax = 1;
++		return;
++	}
++	NSString *name = args[1] ? [NSString stringWithUTF8String:G2H(args[1])] : nil;
++	if (!valid_name(name))
++		return;
++	NSString *path = [root stringByAppendingPathComponent:name.lowercaseString];
++	if (write) {
++		if (args[3] > (uint32_t)save_limit || (args[3] && !args[2]))
++			return;
++		NSData *data = [NSData dataWithBytes:G2H(args[2]) length:args[3]];
++		r->rax = [data writeToFile:path options:NSDataWritingAtomic error:NULL];
++		if (!r->rax) fprintf(stderr, "[dirt3-saves] Could not write a save to the backups folder.\n");
++		return;
++	}
++	struct stat st;
++	if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > save_limit)
++		return;
++	if (remove) {
++		r->rax = unlink(path.fileSystemRepresentation) == 0;
++	} else if (exists) {
++		r->rax = 1;
++	} else if (size) {
++		r->rax = (uint32_t)st.st_size;
++	} else if (time) {
++		r->rax = st.st_mtime;
++	} else if (read && args[2] && args[3] <= (uint32_t)save_limit) {
++		int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
++		if (fd < 0) return;
++		FILE *file = fdopen(fd, "rb");
++		if (!file) {
++			close(fd);
++			return;
++		}
++		r->rax = fread(G2H(args[2]), 1, args[3], file);
++		fclose(file);
++	}
++}
++
++// Keep Steam authentication and the other interfaces live. Remote Storage has no
++// fallback in an isolated session, so unsupported operations can't reach Steam Cloud.
++int dirt3_steam_saves(const char *interface, const char *method, uint32_t *args, struct hres *r)
++{
++	const char prefix[] = "steam:STEAMREMOTESTORAGE_INTERFACE_VERSION";
++	if (strncmp(interface, prefix, sizeof prefix - 1) != 0)
++		return 0;
++	const char *directory = getenv("MAC32_DIRT3_STEAM_SAVES");
++	const char *app = getenv("SteamAppId");
++	if (!directory || directory[0] != '/' || !app || strcmp(app, "321040"))
++		return 0;
++	r->rax = 0;
++	if (strncmp(interface + sizeof prefix - 1, "012::", 5) != 0)
++		save_error("This Steam Remote Storage version does not support DiRT 3 save backups. Select original saves to play.");
++	pthread_mutex_lock(&save_lock);
++	@autoreleasepool {
++		NSString *root = [NSString stringWithUTF8String:directory];
++		if (!root) save_error("The Steam backups folder path is not valid UTF-8.");
++		if (!storage_ready) prepare_storage(hobj_unwrap(args[0]), root);
++		local_storage(root, method, args, r);
++	}
++	pthread_mutex_unlock(&save_lock);
++	return 1;
++}

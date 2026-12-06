@@ -32,7 +32,15 @@ The GitHub download is ad-hoc signed. If macOS says it cannot verify the develop
 
 Use the macOS ZIP release with RecompLauncher. In **Easy Setup**, drop your existing `DiRT 3 Complete Edition.app` or choose the folder containing it. Setup checks that it is the 32-bit Mac game. **Play** then starts the game directly. For the Steam edition, keep Steam open and signed in.
 
-In the game's RecompLauncher settings you can choose the display mode, skip or play startup videos, and enable or disable DualSense adaptive triggers. The default choices use your existing DiRT 3 Launcher preferences. The game continues to use its usual macOS save location.
+In the game's RecompLauncher settings you can choose the display mode, skip or play startup videos, and enable or disable DualSense adaptive triggers. The default choices use your existing DiRT 3 Launcher preferences.
+
+#### Save backups on the Mac Steam edition
+
+1. In RecompLauncher, open DiRT 3's settings and find **Steam Save Storage**.
+2. Choose **Import from Steam Cloud into RecompLauncher** to copy your existing profiles. Keep Steam open, signed in to the right account, and let Steam Cloud finish syncing before you press **Play**. Import runs only while the RecompLauncher save folder is empty.
+3. Choose **RecompLauncher backups** to play using the imported profiles, or select it from the start to create a fresh profile. After a session, use the game's **Saves** tab in RecompLauncher to view and restore its backups.
+
+Progress in the RecompLauncher copy stays separate from Steam Cloud. **Steam Cloud (original)** returns you to the original Steam profiles and is the default. The DMG launcher and the standalone edition continue to use their existing save locations.
 
 ## Graphics and startup videos
 
@@ -122,6 +130,7 @@ git -C "$runtime" apply "$PWD/patches/mac32-stadia-rumble.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-language-preferences.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-haptics.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-dualsense-feedback.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-dirt3-steam-saves.patch"
 LLVM="$llvm" "$runtime/tools/get-llvm.sh"
 
 sdk="$(xcrun --sdk macosx --show-sdk-path)"

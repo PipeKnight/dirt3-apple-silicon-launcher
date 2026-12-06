@@ -8,7 +8,7 @@ private let steamIdentifier = "com.valvesoftware.steam"
 private let steamGameDirectory = "Library/Application Support/Steam/steamapps/common/DiRT 3 Complete Edition"
 
 private enum LaunchError: LocalizedError {
-    case wrongApp, ambiguousFolder, missingSteam, missingRuntime, activeSession, logCreation
+    case wrongApp, ambiguousFolder, missingSteam, missingRuntime, activeSession, logCreation, missingRecompData
     case invalidOption(String)
 
     var errorDescription: String? {
@@ -19,6 +19,7 @@ private enum LaunchError: LocalizedError {
         case .missingRuntime: "The compatibility runtime is missing. Replace this launcher with a complete copy."
         case .activeSession: "A compatibility session is already running. Quit it before starting DiRT 3."
         case .logCreation: "The launcher could not create its session log."
+        case .missingRecompData: "Open the ZIP version in RecompLauncher to use Steam save backups."
         case .invalidOption(let option): "Unrecognized launch option: \(option)"
         }
     }
@@ -61,9 +62,14 @@ private func selectedGame(at path: String) throws -> URL {
 }
 
 private struct LaunchOptions {
+    enum Saves {
+        case original, backups, importSteam
+    }
+
     var windowed: Bool
     var skipVideos: Bool
     var adaptiveTriggers: Bool
+    var saves: Saves = .original
 
     static func saved() -> Self {
         let defaults = UserDefaults.standard
@@ -81,6 +87,8 @@ private struct LaunchOptions {
         case "--play-videos": skipVideos = false
         case "--adaptive-triggers": adaptiveTriggers = true
         case "--no-adaptive-triggers": adaptiveTriggers = false
+        case "--steam-save-backups": saves = .backups
+        case "--import-steam-saves": saves = .importSteam
         default: throw LaunchError.invalidOption(argument)
         }
     }
@@ -97,6 +105,21 @@ private func gameProcess(for game: URL, options: LaunchOptions) throws -> Proces
     child.executableURL = runtime
     child.arguments = ["-v", game.path]
     var environment = ProcessInfo.processInfo.environment
+    environment.removeValue(forKey: "MAC32_DIRT3_STEAM_SAVES")
+    environment.removeValue(forKey: "MAC32_DIRT3_IMPORT_STEAM_SAVES")
+    if isSteamGame(game), options.saves != .original {
+        guard environment["RECOMPLAUNCHER"] == "1",
+              let data = environment["RECOMPLAUNCHER_DATA"], data.hasPrefix("/") else {
+            throw LaunchError.missingRecompData
+        }
+        let storage = URL(fileURLWithPath: data, isDirectory: true)
+            .appendingPathComponent("steam-saves", isDirectory: true)
+        try FileManager.default.createDirectory(at: storage.deletingLastPathComponent(), withIntermediateDirectories: true)
+        environment["MAC32_DIRT3_STEAM_SAVES"] = storage.path
+        if options.saves == .importSteam {
+            environment["MAC32_DIRT3_IMPORT_STEAM_SAVES"] = "1"
+        }
+    }
     environment["MAC32_DIRT3_DIRECT"] = "1"
     environment["MAC32_DIRT3_SKIP_STARTUP_VIDEOS"] = options.skipVideos ? "1" : "0"
     environment["MAC32_DIRT3_WINDOW_MODE"] = options.windowed ? "windowed" : "fullscreen"

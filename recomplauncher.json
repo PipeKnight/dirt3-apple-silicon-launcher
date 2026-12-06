@@ -23,6 +23,7 @@
     "program": ["DiRT 3 Launcher.app/Contents/MacOS/DiRT3Launcher"],
     "args": ["--game={input:game}"]
   },
+  "saves": ["{data}/steam-saves"],
   "settings": [
     {
       "id": "window_mode",
@@ -54,11 +55,23 @@
         { "label": "On", "args": ["--adaptive-triggers"] },
         { "label": "Off", "args": ["--no-adaptive-triggers"] }
       ]
+    },
+    {
+      "id": "steam_saves",
+      "label": "Steam Save Storage",
+      "help": "Choose where the Mac Steam edition saves. RecompLauncher can back up and restore its own copy. Import copies the signed-in Steam profile into an empty backups folder.",
+      "in": "args",
+      "choices": [
+        { "label": "Steam Cloud (original)", "args": [] },
+        { "label": "RecompLauncher backups", "args": ["--steam-save-backups"] },
+        { "label": "Import from Steam Cloud into RecompLauncher", "args": ["--import-steam-saves"] }
+      ]
     }
   ],
   "exit_codes": {
     "66": "Your 32-bit Mac copy could not be found. Select it again in Easy Setup.",
     "69": "Open Steam and sign in, then click Play again.",
+    "74": "Could not open or import the Steam saves. See the session log for details.",
     "78": "This build of the 32-bit Mac game is not supported. See the supported editions in the project README."
   }
 }
