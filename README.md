@@ -6,6 +6,10 @@ Codemasters developed DiRT 3. Feral Interactive developed and published the Mac 
 
 **[Download the latest release for macOS](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/releases/latest)**
 
+This branch is a diagnostic build for [Steam startup issue #3](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/issues/3).
+After one launch, check **Show Logs** for `[dirt3-audio]` and report whether
+the main menu and sound work. [Test details](findings.md#steam-startup-audio-documents-issue-3)
+
 ## What you need
 
 - An Apple silicon Mac running macOS 15 or later with Rosetta installed.
@@ -131,6 +135,8 @@ git -C "$runtime" apply "$PWD/patches/mac32-language-preferences.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-haptics.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-dualsense-feedback.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-steam-saves.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-root.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-trace.patch"
 LLVM="$llvm" "$runtime/tools/get-llvm.sh"
 
 sdk="$(xcrun --sdk macosx --show-sdk-path)"

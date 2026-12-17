@@ -1,0 +1,92 @@
+diff --git a/patches/dirt3_2015_version.c b/patches/dirt3_2015_version.c
+index f173938..2f9811b 100644
+--- a/patches/dirt3_2015_version.c
++++ b/patches/dirt3_2015_version.c
+@@ -1,6 +1,7 @@
+ #include "../src/patches.h"
+ #include <CoreServices/CoreServices.h>
+ #include <mach-o/loader.h>
++#include <mach/mach.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -260,6 +261,61 @@ static void retarget_rel32(g32 call, struct hfn *thunk)
+ 	memcpy(G2H(call + 1), &relative, sizeof relative);
+ }
+ 
++// Issue #3 diagnostic only. Reads the already-loaded resource descriptor
++// on a missing root, never file paths, file contents or unbounded strings.
++static g32 audio_text;
++
++static bool audio_snapshot(g32 address, void *out, size_t length)
++{
++	vm_size_t n = 0;
++	return address >= LOW_START && address <= LOW_END - length &&
++		vm_read_overwrite(mach_task_self(), address, length, (vm_address_t)out, &n)
++			== KERN_SUCCESS && n == length;
++}
++
++static void report_audio_document(g32 document)
++{
++	// The document is at ebp-0x98. Only interpret the resource frame for
++	// the verified varieties callback chain, not other audio document users.
++	const g32 returns[] = {0xf75a6b, 0xf13d25, 0xf16b43};
++	g32 frame = document + 0x98;
++	for (size_t i = 0; i < sizeof returns / sizeof returns[0]; i++) {
++		g32 link[2];
++		if (!audio_snapshot(frame, link, sizeof link) ||
++			link[1] != audio_text + (returns[i] - 0xba50)) return;
++		if (i < 2) frame = link[0];
++	}
++	struct { g32 name; char label[32]; g32 data, size; } resource;
++	if (!audio_snapshot(frame - 0x48, &resource, sizeof resource) ||
++		resource.name != frame - 0x44) return;
++	char label[33] = {0};
++	for (size_t i = 0; i < 32 && resource.label[i]; i++) {
++		unsigned char c = resource.label[i];
++		label[i] = c >= 32 && c <= 126 && c != '/' && c != '\\' ? c : '?';
++	}
++	unsigned char header[4];
++	const char *kind = "other";
++	if (!resource.size) kind = "empty";
++	else if (resource.size < sizeof header) kind = "short";
++	else if (!audio_snapshot(resource.data, header, sizeof header)) kind = "unavailable";
++	else if (!memcmp(header, "\0\x05\x16\x07", 4)) kind = "AppleDouble";
++	else if (header[0] == '<') kind = "markup";
++	fprintf(stderr, "[dirt3-audio] varieties label=%s bytes=%u header=%s\n",
++		label, resource.size, kind);
++}
++
++static void diagnose_audio_root(uint32_t *args, struct hres *r)
++{
++	g32 root = gcall(audio_text + (0xba3af0 - 0xba50), 1, A(0));
++	if (!root) {
++		fprintf(stderr, "[dirt3-audio] missing root; using invalid-document exit\n");
++		report_audio_document(A(0));
++	}
++	RET(root);
++}
++
++static struct hfn audio_thunk = R("DiRT 3 audio root diagnostic", diagnose_audio_root);
++
+ extern struct image *macho_dlopen(const char *path);
+ 
+ static void patch_terminal_flash(struct image *image, const struct profile *profile)
+@@ -369,9 +425,14 @@ static int apply(struct image *image)
+ 	g32 storage = text + profile->storage.offset;
+ 	*(uint8_t *)G2H(storage) = 0xe9;
+ 	retarget_rel32(storage, &in_image_text_thunk);
+-	if (profile->steam_audio)
+-		fprintf(stderr, "[mac32] DiRT 3 audio root guard: %s\n",
+-			guard_audio_root(text, text_size) ? "active" : "instruction mismatch");
++	if (profile->steam_audio) {
++		bool guarded = guard_audio_root(text, text_size);
++		fprintf(stderr, "[dirt3-audio] root guard: %s\n", guarded ? "active" : "instruction mismatch");
++		if (guarded && !enabled("MAC32_DIRT3_NO_AUDIO_TRACE")) {
++			audio_text = text;
++			retarget_rel32(text + (0xdf5de3 - 0xba50), &audio_thunk);
++		}
++	}
+ 	version_patch_active = 1;
+ 	fprintf(stderr, "[mac32] DiRT 3 compatibility profile: %s\n", profile->name);
+ 	return 1;

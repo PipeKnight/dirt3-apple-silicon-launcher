@@ -1,5 +1,30 @@
 # Initial investigation
 
+## Steam startup audio documents (issue 3)
+
+The [reported crash](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/issues/3)
+on Mac Steam `1.0.3 (92701.18470.3)` is in the first name lookup after the
+audio document parser returns success but the root lookup returns zero.
+The reported `+0xba3126` is relative to the Mach header (preferred address
+`0x1000`), so the faulting instruction is at `0xba4126`. The caller at
+`0xdf5df0` dereferences that missing root. The `varieties` callback takes
+the `.var` entries from `audio/composer_objects/`. The report does not yet
+identify the offending resource or explain why it lacks a root.
+
+The guard checks five instruction sequences before changing the Steam
+process in memory. A missing root takes the existing invalid-document
+path (status 2), including both destructors. The separate trace patch
+logs a bounded label, size and header classification on the matching
+callback chain only. Search **Show Logs** for `[dirt3-audio]`.
+
+`python3 tests/audio_root.py /path/to/built/mac32` builds a synthetic i386
+guest with the relevant instruction signatures and stub callees. With the
+edit disabled the null case reproduced `signal 11`, address `0x4`, exit
+139. With the edit, valid and missing roots and an existing parser error
+all reached cleanup. The synthetic AppleDouble header tests the diagnostic,
+not the cause of the original report. Full startup on the affected Mac is
+still pending.
+
 ## Test input
 
 | Property | Observed value |

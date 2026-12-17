@@ -1,0 +1,74 @@
+diff --git a/patches/dirt3_2015_version.c b/patches/dirt3_2015_version.c
+index 79ad205..f173938 100644
+--- a/patches/dirt3_2015_version.c
++++ b/patches/dirt3_2015_version.c
+@@ -142,6 +142,7 @@ struct signature {
+ 
+ struct profile {
+ 	const char *name;
++	bool steam_audio;
+ 	struct signature version, version_string, options, videos, json_call, json_parser, storage, motion, rumble;
+ 	struct { g32 table, enter, exit, tick; } flash;
+ };
+@@ -175,6 +176,7 @@ static const struct profile profiles[] = {
+ 	},
+ 	{
+ 		.name = "Steam 1.0.3 (92701.18470.3)",
++		.steam_audio = true,
+ 		.version = SIG(0x7a3e12, 0xba50,
+ 			"\x8b\x45\xf0\x83\xe0\x0f\x89\xd9\x83\xe1\x10\xc1\xe1\x08\x83\xfb\x0a\xba\x00"
+ 			"\x10\x00\x00\x0f\x45\xd1\x09\xd6\x09\xc6\x89\xb7\xb6\xe9\x2d\x01"),
+@@ -215,6 +217,43 @@ static int enabled(const char *name)
+ 	return value && !strcmp(value, "1");
+ }
+ 
++// Steam audio documents can parse successfully but have no root element.
++// Check the lookup, first name access, error exit and shared cleanup together.
++static bool guard_audio_root(g32 text, uint32_t size)
++{
++	static const struct signature sites[] = {
++		SIG(0xdf5dc4, 0xba50,
++			"\x89\x74\x24\x04\x89\x1c\x24\xe8\xd0\xd9\xda\xff\x89\xc6\x85\xf6"
++			"\x74\x0d\x8b\x87\x67\x43\xb8\x00\x89\x30\xe9\xae\x00\x00\x00"
++			"\x89\x1c\x24\xe8\x05\xdd\xda\xff\x89\xc6\x89\x34\x24\xe8\x2b\xe3\xda\xff"
++			"\x8d\x8f\x33\xca\x90\x00\x89\x4c\x24\x04\x89\x04\x24"),
++		SIG(0xba3af0, 0xba50, "\x55\x89\xe5\x53\x57\x56\x83\xec\x2c\x8b\x4d\x08"
++			"\x8b\x41\x1c\x85\xc0\x0f\x84\x96\x00\x00\x00"),
++		SIG(0xba4120, 0xba50, "\x55\x89\xe5\x8b\x45\x08\x8b\x40\x04\x5d\xc3"),
++		SIG(0xdf5e47, 0xba50, "\x8b\x87\x67\x43\xb8\x00\xc7\x00\x02\x00\x00\x00"
++			"\xbe\x02\x00\x00\x00\xeb\x37"),
++		SIG(0xdf5e91, 0xba50, "\x89\x1c\x24\x8d\x7d\x88\xe8\x14\xdb\xda\xff"
++			"\x89\x3c\x24\xe8\xac\xbe\xda\xff"),
++	};
++	for (size_t i = 0; i < sizeof sites / sizeof sites[0]; i++)
++		if (!matches(text, size, sites[i])) return false;
++
++	// Reuse the short jump to cleanup at df5e58 for an existing parse
++	// error. This leaves room to check the root before reading its name.
++	static const uint8_t guard[] = {
++		0x74, 0x0a,                                  // success -> df5de0
++		0x8b, 0x87, 0x67, 0x43, 0xb8, 0, 0x89, 0x30, // save parse error
++		0xeb, 0x78,                                  // -> df5e58 -> df5e91
++		0x89, 0x1c, 0x24,                            // document argument
++		0xe8, 0x08, 0xdd, 0xda, 0xff,                // root (ba3af0)
++		0x85, 0xc0, 0x74, 0x5b,                      // null -> df5e47 (invalid document)
++		0x96,                                        // xchg eax,esi; next: mov esi,(esp)
++	};
++	_Static_assert(sizeof guard == 0xdf5ded - 0xdf5dd4, "audio guard size");
++	memcpy(G2H(text + (0xdf5dd4 - 0xba50)), guard, sizeof guard);
++	return true;
++}
++
+ static void retarget_rel32(g32 call, struct hfn *thunk)
+ {
+ 	int32_t relative = (int32_t)(hfn_stub(thunk) - (call + 5));
+@@ -330,6 +369,9 @@ static int apply(struct image *image)
+ 	g32 storage = text + profile->storage.offset;
+ 	*(uint8_t *)G2H(storage) = 0xe9;
+ 	retarget_rel32(storage, &in_image_text_thunk);
++	if (profile->steam_audio)
++		fprintf(stderr, "[mac32] DiRT 3 audio root guard: %s\n",
++			guard_audio_root(text, text_size) ? "active" : "instruction mismatch");
+ 	version_patch_active = 1;
+ 	fprintf(stderr, "[mac32] DiRT 3 compatibility profile: %s\n", profile->name);
+ 	return 1;
