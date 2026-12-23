@@ -516,3 +516,15 @@ outside the runtime patch.
 | Static recompilation of Mac binaries | NightSight's framework lifts i386 Mach-O to C and builds for ARM64. Its JPTG project is a precedent for this input format. DiRT 3 would need its own jump-table, C++ and Objective-C validation, along with a runtime for the APIs it exercises. [Recomp-Framework](https://github.com/NightSightProductions/Recomp-Framework) |
 | Static recompilation of console games | Sonic Unleashed uses XenonRecomp to translate Xbox 360 PowerPC code and a separate runtime for platform behavior and shaders. This is a precedent for the workflow, with a different input format and ABI. [Unleashed Recompiled](https://github.com/hedge-dev/UnleashedRecomp), [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) |
 | Windows edition through CrossOver | Valve/Codemasters distributed the Complete Edition for Windows and Mac on Steam. CodeWeavers lists limited macOS functionality for its DiRT 3 entry. A separate Windows entitlement or installer is needed. Runtime availability and playability for that edition on this Mac are unverified. [Steam release announcement](https://store.steampowered.com/oldnews/?appgroupname=DiRT+3+Complete+Edition&appids=321040&feed=steam_community_announcements), [CodeWeavers DiRT 3 compatibility](https://www.codeweavers.com/compatibility/crossover/colin-mcrae-dirt-3) |
+
+## Narrator and co-driver speech
+
+[Issue #4](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/issues/4) reported missing narration and rally pace notes in standalone 1.0. The English Steam 1.0.3 build also lost speech with a new profile on macOS 15.7.7. The game opened both voice archives. Music and engine sounds still played.
+
+The Vorbis decoder clears `errno` before calling its reader. If the reader returns zero bytes, the decoder checks `errno` to distinguish the end of the stream from a read failure. The old bridge used one shared word and copied the host error over the game's value on every call to `__error()`. A stale error could therefore turn a normal end of stream into a failed open.
+
+The runtime now gives each game thread a writable error slot in the space already reserved above its guest stack. Once a thread requests the address, the bridge passes changes in both directions across host calls. The game keeps using its own decoder and language files.
+
+In two instrumented runs with copies of the same Steam profile, all three opening voice clips returned `-128` before the fix and opened successfully afterwards. The DiRT Tour introduction and the co-driver calls in Finland, Mutanen were audible after the change. The standalone edition still needs a listening test.
+
+`tests/errno_i386.c` reproduces the stale error on the v0.8.0 runtime and checks per-thread storage and cached pointers. `tests/audio_graph_i386.c` checks mono and stereo sample transfer through the audio graph independently of the decoder.

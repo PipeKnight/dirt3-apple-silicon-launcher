@@ -84,6 +84,8 @@ After a Steam game-language change, DiRT 3 may ask you to quit and relaunch once
 
 If the launcher reports that no compatibility profile matched, check the build of your Mac copy. Profile selection checks the instructions the runtime needs to patch. Executables with different SHA-256 hashes can use the same profile when those instructions match.
 
+If you hear music and engine sounds but no narrator or co-driver, update to **v0.8.1** or later and relaunch the game. You can keep your current profile. [Voice playback fix](findings.md#narrator-and-co-driver-speech)
+
 **Show Logs** reveals the latest launcher session log in Finder, even after reopening the launcher. When [reporting an issue](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/issues), include your Mac model, macOS version, game edition and build number. Share relevant log lines after removing account identifiers and personal paths.
 
 To inspect a local game bundle from this repository, use Python 3 and the Xcode command-line tools.
@@ -131,6 +133,7 @@ git -C "$runtime" apply "$PWD/patches/mac32-language-preferences.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-haptics.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-dualsense-feedback.patch"
 git -C "$runtime" apply "$PWD/patches/mac32-dirt3-steam-saves.patch"
+git -C "$runtime" apply "$PWD/patches/mac32-thread-errno.patch"
 LLVM="$llvm" "$runtime/tools/get-llvm.sh"
 
 sdk="$(xcrun --sdk macosx --show-sdk-path)"

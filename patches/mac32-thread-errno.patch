@@ -1,0 +1,86 @@
+diff --git a/src/cpu.c b/src/cpu.c
+--- a/src/cpu.c
++++ b/src/cpu.c
+@@ -25,12 +25,22 @@
+ 
+ static pthread_key_t tsd_key;		// slot read by the trampoline via %gs
+ static __thread g32 guest_stack_top;
++__thread int *guest_errno_slot;
++
++int *guest_errno_address(void)
++{
++	// cpu_thread_init reserves 64 bytes above the stack. This word is
++	// outside all argument frames and lives as long as this guest stack.
++	guest_errno_slot = G2H(guest_stack_top + 16);
++	return guest_errno_slot;
++}
+ 
+ // each thread's guest stack goes back when the thread ends (GCD retires
+ // idle worker threads all the time, and each one that ran guest code has one)
+ static pthread_key_t stack_key;
+ static void free_stack(void *base)
+ {
++	guest_errno_slot = NULL;
+ 	low_free((g32)(uintptr_t)base);
+ 	guest_stack_top = 0;	// a guest key destructor that runs later gets a new one
+ }
+diff --git a/src/libc.c b/src/libc.c
+--- a/src/libc.c
++++ b/src/libc.c
+@@ -205,13 +205,10 @@
+ static void t_NSGetEnviron(uint32_t *args, struct hres *r) { (void)args; if (!nsenviron) { nsenviron = gmalloc(4); init_environ(nsenviron); } RET(nsenviron); }
+ static void t_NSGetProgname(uint32_t *args, struct hres *r) { (void)args; if (!nsprogname) { nsprogname = gmalloc(4); init_progname(nsprogname); } RET(nsprogname); }
+ 
+-static g32 errno_slot;
+ static void t_error(uint32_t *args, struct hres *r)
+ {
+ 	(void)args;
+-	if (!errno_slot) errno_slot = gmalloc(4);	// TODO: per thread
+-	*(int32_t *)G2H(errno_slot) = errno;
+-	RET(errno_slot);
++	RET(H2G(guest_errno_address()));
+ }
+ 
+ static void t_stack_chk_fail(uint32_t *args, struct hres *r)
+diff --git a/src/mac32.h b/src/mac32.h
+--- a/src/mac32.h
++++ b/src/mac32.h
+@@ -46,6 +46,9 @@
+ 
+ typedef void (*rawfn)(uint32_t *args, struct hres *r);
+ 
++// Set only on threads that have asked for the i386 errno address.
++extern __thread int *guest_errno_slot;
++int *guest_errno_address(void);
+ void cpu_init(void);
+ void cpu_thread_init(uint32_t stack_size);	// give this host thread a guest stack
+ uint64_t gcall(g32 fn, int nargs, ...);
+diff --git a/src/thunks.c b/src/thunks.c
+--- a/src/thunks.c
++++ b/src/thunks.c
+@@ -15,6 +15,7 @@
+ #include <stdarg.h>
+ #include <pthread.h>
+ #include <os/lock.h>
++#include <errno.h>
+ 
+ uint64_t host_invoke(void *fn, const uint64_t ints[6], const double fps[8],
+ 		     const uint64_t *stk, long nstk, double *xmm0_out);
+@@ -307,6 +308,9 @@
+ 	if (h->gl && gl_last_context && !CGLGetCurrentContext()) gl_adopt_context(h->name);
+ 	ring[ring_n++ % RING] = idx;
+ 	if (trace_calls && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
++	// Guest code writes directly through __error(). Pass those writes to
++	// libc, then publish any error to cached guest pointers on return.
++	if (guest_errno_slot) errno = *guest_errno_slot;
+ 	switch (h->kind) {
+ 	case 'G': call_generic(h, args, r); break;
+ 	case 'R': ((rawfn)h->fn)(args, r); break;
+@@ -314,6 +318,7 @@
+ 	case 'C': ((void (*)(struct hfn *, uint32_t *, struct hres *))h->fn)(h, args, r); break;
+ 	default: die("bad host entry %s", h->name);
+ 	}
++	if (guest_errno_slot) *guest_errno_slot = errno;
+ }
+ 
+ void thunks_init(void)
