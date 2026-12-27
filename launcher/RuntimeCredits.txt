@@ -1,0 +1,14 @@
+DiRT 3 Launcher 1.0.0 (27 December 2026)
+
+The bundled runtime modifies Boris Khesin's mac32, revision
+dcfed5b9ad1ca1356bddd39ac6a26e564d536c28. See NOTICE and COPYING.
+
+The direct host calls, thread slots and i386 memory and thread functions
+adapt work by Jayson Virissimo under GPL-3.0-or-later:
+https://github.com/jaysonvirissimo/mac32/commit/0fa85a362842e7426b4ff723e8c0ed5faa1e9bcc
+https://github.com/jaysonvirissimo/mac32/commit/2e30c1aa095a7b3a4b8a1ee17fe46de0674d1b36
+https://github.com/jaysonvirissimo/mac32/commit/0d75a23a11412c3610b1c701a4e75c9cd0f0f7f1
+
+The corresponding source, ordered patches and build instructions are
+available in DiRT-3-Launcher-source.tar.gz alongside the application:
+https://github.com/PipeKnight/dirt3-apple-silicon-launcher/releases/tag/v1.0.0

@@ -1,0 +1,349 @@
+Adapted from Jayson Virissimo, GPL-3.0-or-later:
+https://github.com/jaysonvirissimo/mac32/commit/0d75a23a11412c3610b1c701a4e75c9cd0f0f7f1
+
+diff --git a/guest/Makefile b/guest/Makefile
+index ac558d4..312a566 100644
+--- a/guest/Makefile
++++ b/guest/Makefile
+@@ -10,7 +10,7 @@ all: selftest.dylib libmac32rt.dylib libmac32cxx.dylib libmac32cxx2.dylib libmac
+ selftest.dylib: selftest.c libSystem.tbd
+ 	$(LINK) $^ -o $@
+ 
+-libmac32rt.dylib: rt.c rtstring.c objcexc.c setjmp.s tlv.s libSystem.tbd
++libmac32rt.dylib: rt.c rtstring.c rtfast.c objcexc.c setjmp.s tlv.s libSystem.tbd
+ 	$(LINK) -install_name /usr/lib/libmac32rt.dylib $^ -o $@
+ 
+ # LLVM libc++ for programs linked against /usr/lib/libc++.1.dylib
+diff --git a/guest/libSystem.tbd b/guest/libSystem.tbd
+index a797659..8890a75 100644
+--- a/guest/libSystem.tbd
++++ b/guest/libSystem.tbd
+@@ -9,5 +9,9 @@ exports:
+                    _mac32_guest_fatal, _mac32_tlv_addr, _malloc, _free, _strcmp,
+                    _memcpy, _memmove, _strlen, _memcmp, _mac32_exc_top,
+                    _mac32_exc_set_top, _objc_msgSend, _CGRectIntegral,
+-                   _CGRectGetMaxX, _CGAffineTransformMakeScale, _CGPointApplyAffineTransform ]
++                   _CGRectGetMaxX, _CGAffineTransformMakeScale, _CGPointApplyAffineTransform,
++                   _mac32_identity_offset, _mac32_guest_keys, _mac32_host_pthread_equal, _mac32_host_pthread_self,
++                   _mac32_host_pthread_getspecific, _mac32_host_pthread_setspecific,
++                   _mac32_host___memcpy_chk, _mac32_host___memmove_chk,
++                   _mac32_host___memset_chk ]
+ ...
+diff --git a/guest/rtfast.c b/guest/rtfast.c
+new file mode 100644
+index 0000000..2c30ffd
+--- /dev/null
++++ b/guest/rtfast.c
+@@ -0,0 +1,141 @@
++// 32-bit versions of system calls that do almost nothing on the host. A host
++// call costs two mode switches under Rosetta (about 110 ns); these run in
++// guest code instead. The loader binds a program's imports of these names
++// here (guest_preferred in src/macho.c; MAC32_HOSTCALLS=1 turns that off).
++// Each falls back to the host version (_mac32_host_...) when it cannot
++// answer by itself.
++
++typedef unsigned long size_t;
++
++// ---- threads -------------------------------------------------------------------
++// Darwin uses %gs for TSD. The host gives us twice its native key:
++// i386 code indexes by four bytes and x86_64 by eight. Only the low
++// word is used by a guest, including callers with inlined TSD operations.
++extern unsigned mac32_identity_offset;
++extern unsigned char *mac32_guest_keys;
++static inline unsigned read_slot(unsigned offset)
++{
++	unsigned value;
++	__asm__ volatile("movl %%gs:(%1), %0" : "=r"(value) : "r"(offset) : "memory");
++	return value;
++}
++
++static inline int valid_key(unsigned key)
++{
++	return key < 2048 && __atomic_load_n(&mac32_guest_keys[key], __ATOMIC_ACQUIRE);
++}
++
++unsigned mac32_host_pthread_self(void);
++void *mac32_host_pthread_getspecific(unsigned key);
++int mac32_host_pthread_setspecific(unsigned key, const void *value);
++
++unsigned mac32_guest_pthread_self(void)
++{
++	unsigned id = read_slot(mac32_identity_offset);
++	return id ? id : mac32_host_pthread_self();
++}
++
++// Distinct records may still represent the same thread. Let the host
++// handle the two underlying host handles in that uncommon case.
++int mac32_host_pthread_equal(unsigned a, unsigned b);
++int mac32_guest_pthread_equal(unsigned a, unsigned b)
++{
++	if (a == b) return 1;
++	if (!a || !b) return 0;
++	return mac32_host_pthread_equal(a, b);
++}
++
++void *mac32_guest_pthread_getspecific(unsigned key)
++{
++	if (valid_key(key)) return (void *)read_slot(key * 4);
++	return mac32_host_pthread_getspecific(key);
++}
++
++int mac32_guest_pthread_setspecific(unsigned key, const void *value)
++{
++	if (valid_key(key)) {
++		__asm__ volatile("movl %0, %%gs:(,%1,4)" :: "r"(value), "r"(key) : "memory");
++		return 0;
++	}
++	return mac32_host_pthread_setspecific(key, value);
++}
++
++// ---- memory ----------------------------------------------------------------------
++// 16-byte SSE2 loads and stores (every Intel Mac has SSE2). rep movsb is slow
++// under Rosetta (about 0.4 ns a byte), so it is not used. Measured against the
++// host versions from 16 bytes to 8 MB, these are faster at every size, so no
++// size goes to the host.
++// -fno-builtin keeps the compiler from turning these loops into calls to
++// themselves.
++#include <emmintrin.h>
++typedef unsigned __attribute__((may_alias, aligned(1))) word;
++typedef unsigned char u8;
++
++static inline void copy_up(u8 *d, const u8 *s, size_t n)
++{
++	for (; n >= 16; d += 16, s += 16, n -= 16)
++		_mm_storeu_si128((__m128i *)d, _mm_loadu_si128((const __m128i *)s));
++	for (; n >= 4; d += 4, s += 4, n -= 4) *(word *)d = *(const word *)s;
++	for (; n; n--) *d++ = *s++;
++}
++
++void *mac32_guest_memcpy(void *d, const void *s, size_t n)
++{
++	copy_up(d, s, n);
++	return d;
++}
++
++void *mac32_guest_memmove(void *d, const void *s, size_t n)
++{
++	u8 *dp = d;
++	const u8 *sp = s;
++	if ((unsigned)dp - (unsigned)sp >= n || dp == sp) { copy_up(dp, sp, n); return d; }	// forward is safe
++	dp += n; sp += n;					// d above s, overlapping: from the end
++	for (; n >= 16; n -= 16) { dp -= 16; sp -= 16; _mm_storeu_si128((__m128i *)dp, _mm_loadu_si128((const __m128i *)sp)); }
++	for (; n; n--) *--dp = *--sp;
++	return d;
++}
++
++void *mac32_guest_memset(void *d, int c, size_t n)
++{
++	u8 *p = d;
++	__m128i v = _mm_set1_epi8((char)c);
++	for (; n >= 16; p += 16, n -= 16) _mm_storeu_si128((__m128i *)p, v);
++	for (; n; n--) *p++ = (u8)c;
++	return d;
++}
++
++void mac32_guest_bzero(void *d, size_t n) { mac32_guest_memset(d, 0, n); }
++void mac32_guest___bzero(void *d, size_t n) { mac32_guest_memset(d, 0, n); }
++
++int mac32_guest_memcmp(const void *a, const void *b, size_t n)
++{
++	const u8 *p = a, *q = b;
++	for (; n >= 16; p += 16, q += 16, n -= 16) {
++		unsigned m = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p),
++									_mm_loadu_si128((const __m128i *)q)));
++		if (m != 0xffff) { unsigned i = (unsigned)__builtin_ctz(~m); return p[i] - q[i]; }
++	}
++	for (; n; p++, q++, n--)
++		if (*p != *q) return *p - *q;
++	return 0;
++}
++
++// the checked versions: a size past the destination goes to the host, which
++// reports it the same way as before
++void *mac32_host___memcpy_chk(void *d, const void *s, size_t n, size_t dl);
++void *mac32_host___memmove_chk(void *d, const void *s, size_t n, size_t dl);
++void *mac32_host___memset_chk(void *d, int c, size_t n, size_t dl);
++
++void *mac32_guest___memcpy_chk(void *d, const void *s, size_t n, size_t dl)
++{
++	return n > dl ? mac32_host___memcpy_chk(d, s, n, dl) : mac32_guest_memcpy(d, s, n);
++}
++void *mac32_guest___memmove_chk(void *d, const void *s, size_t n, size_t dl)
++{
++	return n > dl ? mac32_host___memmove_chk(d, s, n, dl) : mac32_guest_memmove(d, s, n);
++}
++void *mac32_guest___memset_chk(void *d, int c, size_t n, size_t dl)
++{
++	return n > dl ? mac32_host___memset_chk(d, c, n, dl) : mac32_guest_memset(d, c, n);
++}
+diff --git a/src/libc3.c b/src/libc3.c
+index 8afcad4..566cdf5 100644
+--- a/src/libc3.c
++++ b/src/libc3.c
+@@ -707,6 +707,9 @@ static struct hfn libc3[] = {
+ 	G("_sched_get_priority_max", sched_get_priority_max, "i:i"), G("_sched_get_priority_min", sched_get_priority_min, "i:i"),
+ 	R("_SPBOpenDevice", t_snd_fail), R("_SPBCloseDevice", t_snd_fail), R("_SPBGetDeviceInfo", t_snd_fail),
+ 	R("_SPBSetDeviceInfo", t_snd_fail), R("_SPBRecord", t_snd_fail), R("_SPBStopRecording", t_snd_fail),
++	G("_mac32_host___memcpy_chk", w_memcpy_chk, "p:ppuu"),
++	G("_mac32_host___memmove_chk", w_memmove_chk, "p:ppuu"),
++	G("_mac32_host___memset_chk", w_memset_chk, "p:piuu"),
+ 	G("___memcpy_chk", w_memcpy_chk, "p:ppuu"), G("_mbstowcs", w_mbstowcs, "u:ppu"), G("_wcstombs", w_wcstombs, "u:ppu"),
+ 	G("_wcscoll", wcscoll, "i:pp"), G("_wmemcmp", wmemcmp, "i:ppu"), G("_wcstod", w_wcstod, "d:pp"),
+ 	G("_strtof", w_strtof, "f:pp"), G("_truncf", truncf, "f:f"),
+diff --git a/src/macho.c b/src/macho.c
+index bdbe8eb..6daba48 100644
+--- a/src/macho.c
++++ b/src/macho.c
+@@ -219,6 +219,39 @@ const char *macho_addr_name(g32 a, g32 *off)
+ // ---- resolving imports ----------------------------------------------------
+ int unresolved_count;
+ 
++// System calls that do almost nothing on the host bind to 32-bit versions in
++// libmac32rt.dylib (guest/rtfast.c, exported as _mac32_guest<name>), so the
++// program pays no mode switch for them. MAC32_HOSTCALLS=1 binds them to the
++// host as before: for comparison, or if a program misbehaves.
++struct image *guest_rt_image;		// set by load_runtime (main.c)
++static const char *const guest_first[] = {
++	"_pthread_self", "_pthread_equal", "_pthread_getspecific", "_pthread_setspecific",
++	"_memcmp", "_memcpy", "_memmove", "_memset", "_bzero", "___bzero",
++	"___memcpy_chk", "___memmove_chk", "___memset_chk",
++};
++static g32 guest_preferred(const char *name)
++{
++	const char *env = getenv("MAC32_HOSTCALLS");
++	if (env && !strcmp(env, "1")) return 0;
++	if (!guest_rt_image || !name || name[0] != '_') return 0;
++	if (!strncmp(name, "_pthread_", 9)) {
++		if (!cpu_thread_slots) return 0;
++	} else {
++		const char *memory = getenv("MAC32_HOST_MEMORY");
++		if (memory && !strcmp(memory, "1")) return 0;
++	}
++	char base[64];
++	const char *d = strchr(name, '$');		// $UNIX2003 and the like, as in host_lookup
++	snprintf(base, sizeof base, "%.*s", d ? (int)(d - name) : (int)strlen(name), name);
++	for (size_t i = 0; i < sizeof guest_first / sizeof guest_first[0]; i++)
++		if (!strcmp(base, guest_first[i])) {
++			char g[96];
++			snprintf(g, sizeof g, "_mac32_guest%s", base);
++			return macho_sym(guest_rt_image, g);
++		}
++	return 0;
++}
++
+ static g32 resolve(struct image *img, int ord, const char *name, int weak)
+ {
+ 	// host overrides ("!name") win over every guest library: used to switch
+@@ -231,7 +264,9 @@ static g32 resolve(struct image *img, int ord, const char *name, int weak)
+ 		return a;
+ 	}
+ 	if (!(img->mh->flags & MH_TWOLEVEL) || ord == DYNAMIC_LOOKUP_ORDINAL || ord == -2) {
+-		a = macho_find_any(name);
++		for (struct image *i = images; i && !a; i = i->next) a = macho_sym(i, name);
++		if (!a) a = guest_preferred(name);
++		if (!a) a = host_lookup(name);
+ 	} else if (ord == SELF_LIBRARY_ORDINAL) {
+ 		a = macho_sym(img, name);
+ 	} else if (ord == EXECUTABLE_ORDINAL || ord == -1) {
+@@ -239,7 +274,7 @@ static g32 resolve(struct image *img, int ord, const char *name, int weak)
+ 	} else if (ord - 1 < img->ndeps) {
+ 		struct image *d = img->dep[ord - 1];
+ 		if (d) a = sym_in_tree(d, name);
+-		else if (img->depsys[ord - 1]) a = host_lookup(name);
++		else if (img->depsys[ord - 1] && !(a = guest_preferred(name))) a = host_lookup(name);
+ 		if (!a) a = macho_find_any(name);	// moved symbols, our runtime libs
+ 	}
+ 	// a guest library that lost an export the game still imports (newer
+diff --git a/src/main.c b/src/main.c
+index a67e569..801d12a 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -126,7 +126,8 @@ static void load_runtime(void)
+ 	char *slash = strrchr(exe, '/');
+ 	*slash = 0;
+ 	snprintf(rt, sizeof rt, "%s/guest/libmac32rt.dylib", exe);
+-	if (!macho_load(rt)) die("cannot load %s (run make)", rt);
++	extern struct image *guest_rt_image;
++	if (!(guest_rt_image = macho_load(rt))) die("cannot load %s (run make)", rt);
+ 	snprintf(rt, sizeof rt, "%s/guest/libmac32cxx.dylib", exe);	// C++ exceptions + RTTI
+ 	if (!macho_load(rt)) die("cannot load %s (run make)", rt);
+ 	snprintf(rt, sizeof rt, "%s/guest/libmac32cxx2.dylib", exe);	// LLVM libc++ (/usr/lib/libc++.1.dylib)
+diff --git a/tests/guest_string.c b/tests/guest_string.c
+new file mode 100644
+index 0000000..7c4c564
+--- /dev/null
++++ b/tests/guest_string.c
+@@ -0,0 +1,73 @@
++// memcmp, memcpy, memmove, memset, bzero and the _chk versions, which run as
++// 32-bit code (guest/rtfast.c) unless MAC32_HOSTCALLS=1: every length from 0
++// to 70 at every alignment, larger sizes up to 8 KB, overlap both ways, and the
++// sign of memcmp.
++#include <string.h>
++#include <strings.h>
++extern void __bzero(void *, size_t);
++extern void *__memcpy_chk(void *, const void *, size_t, size_t);
++extern void *__memmove_chk(void *, const void *, size_t, size_t);
++extern void *__memset_chk(void *, int, size_t, size_t);
++
++static unsigned char a[160], b[160], c[160], big[3][9000];
++static void fill(unsigned char *p, int n, int seed) { for (int i = 0; i < n; i++) p[i] = (unsigned char)(i * 7 + seed); }
++static int same(const unsigned char *p, const unsigned char *q, int n) { for (int i = 0; i < n; i++) if (p[i] != q[i]) return 0; return 1; }
++
++int main(void)
++{
++	for (int off = 0; off < 4; off++)
++		for (int n = 0; n <= 70; n++) {
++			fill(a, 160, 1); fill(b, 160, 1);
++			if (memcmp(a + off, b + off, n)) return 1;
++			if (n) {
++				b[off + n - 1] ^= 0x80;			// last byte differs, high bit set
++				int r = memcmp(a + off, b + off, n);
++				if (a[off + n - 1] < b[off + n - 1] ? r >= 0 : r <= 0) return 2;
++				if (memcmp(a + off, b + off, n - 1)) return 3;
++			}
++			fill(a, 160, 3); fill(c, 160, 9);
++			if (memcpy(c + off, a + 1, n) != c + off || !same(c + off, a + 1, n)) return 4;
++			if (n && c[off + n] != (unsigned char)((off + n) * 7 + 9)) return 5;	// nothing past the end
++			if (memset(c + off, 0xab, n) != c + off) return 6;
++			for (int i = 0; i < n; i++) if (c[off + i] != 0xab) return 7;
++			bzero(c + off, n);
++			for (int i = 0; i < n; i++) if (c[off + i]) return 8;
++			memset(c, 1, sizeof c);
++			__bzero(c + off, n);
++			for (int i = 0; i < n; i++) if (c[off + i]) return 9;
++		}
++	// memmove with overlap, forward and backward
++	for (int shift = 1; shift < 9; shift++) {
++		fill(a, 160, 5); fill(b, 160, 5);
++		memmove(a + shift, a, 100);
++		if (!same(a + shift, b, 100)) return 10;
++		fill(a, 160, 5);
++		memmove(a, a + shift, 100);
++		if (!same(a, b + shift, 100)) return 11;
++	}
++	// larger sizes: the 16-byte loops and their tails
++	static const int sizes[] = { 255, 256, 257, 1023, 1024, 1025, 4100, 8191 };
++	for (int i = 0; i < 8; i++) {
++		int n = sizes[i];
++		fill(big[0], 9000, 4); fill(big[1], 9000, 4);
++		if (memcmp(big[0] + 3, big[1] + 3, n)) return 15;
++		big[1][3 + n - 2] ^= 1;
++		if (!memcmp(big[0] + 3, big[1] + 3, n) || memcmp(big[0] + 3, big[1] + 3, n - 2)) return 16;
++		memcpy(big[2] + 1, big[0] + 5, n);
++		if (!same(big[2] + 1, big[0] + 5, n)) return 17;
++		fill(big[1], 9000, 4);
++		memmove(big[0] + 7, big[0], n);				// overlap, destination above
++		if (!same(big[0] + 7, big[1], n)) return 18;
++		fill(big[0], 9000, 4);
++		memmove(big[0], big[0] + 7, n);				// overlap, destination below
++		if (!same(big[0], big[1] + 7, n)) return 19;
++		memset(big[2], 0x5a, n);
++		if (big[2][0] != 0x5a || big[2][n - 1] != 0x5a || big[2][n] == 0x5a) return 20;
++	}
++	// the checked versions with sizes that fit
++	fill(a, 160, 2);
++	if (__memcpy_chk(c, a, 50, sizeof c) != c || !same(c, a, 50)) return 12;
++	if (__memmove_chk(c + 1, c, 50, sizeof c - 1) != c + 1 || !same(c + 1, a, 50)) return 13;
++	if (__memset_chk(c, 0, 50, sizeof c) != c || c[0] || c[49]) return 14;
++	return 0;
++}

@@ -1,0 +1,161 @@
+Adapted from Jayson Virissimo, GPL-3.0-or-later:
+https://github.com/jaysonvirissimo/mac32/commit/0fa85a362842e7426b4ff723e8c0ed5faa1e9bcc
+
+diff --git a/src/invoke.s b/src/invoke.s
+index 62e2622..25a17d4 100644
+--- a/src/invoke.s
++++ b/src/invoke.s
+@@ -51,3 +51,19 @@ _host_invoke:
+ 	pop  %rbx
+ 	pop  %rbp
+ 	ret
++
++# uint64_t host_invoke_words(void *fn, const uint64_t ints[6])
++# Tail call using the x86_64 ABI. No floating-point or stack arguments.
++	.globl _host_invoke_words
++	.p2align 4
++_host_invoke_words:
++	mov %rdi, %r10
++	mov %rsi, %r11
++	mov   (%r11), %rdi
++	mov  8(%r11), %rsi
++	mov 16(%r11), %rdx
++	mov 24(%r11), %rcx
++	mov 32(%r11), %r8
++	mov 40(%r11), %r9
++	xor %eax, %eax
++	jmp *%r10
+diff --git a/src/thunks.c b/src/thunks.c
+index b1a63d9..36b765d 100644
+--- a/src/thunks.c
++++ b/src/thunks.c
+@@ -57,6 +57,45 @@ void thunk_register(struct hfn *list, size_t n)
+ 	}
+ }
+ 
++static bool generic_calls;
++uint64_t host_invoke_words(void *fn, const uint64_t ints[6]);
++
++// A generic entry whose arguments are all 32-bit integers, pointers or host object
++// handles (i, u, p, o), at most six, and whose return is v, i, u, p or b, can be called directly: the
++// arguments go in the six integer registers, with no signature to read per call.
++static void plan_fast(struct hfn *f)
++{
++	const char *s = f->sig;
++	if (f->kind != 'G' || !s || !*s || !strchr("viupb", s[0]) || s[1] != ':') return;
++	uint8_t n = 0, sext = 0, obj = 0;
++	for (s += 2; *s; s++, n++) {
++		if (n == 6 || !strchr("iupo", *s)) return;
++		if (*s == 'i') sext |= 1u << n;
++		if (*s == 'o') obj |= 1u << n;
++	}
++	f->fast_n = n;
++	f->fast_sext = sext;
++	f->fast_obj = obj;
++	f->fast_ret = f->sig[0];
++	f->fast = 1;
++}
++
++static void call_fast(struct hfn *h, uint32_t *a, struct hres *r)
++{
++	uint64_t v[6] = {0};
++	for (int k = 0; k < h->fast_n; k++)
++		v[k] = h->fast_sext >> k & 1 ? (uint64_t)(int64_t)(int32_t)a[k]
++		     : h->fast_obj >> k & 1 ? (uint64_t)(uintptr_t)hobj_unwrap(a[k]) : a[k];
++	uint64_t rax = host_invoke_words(h->fn, v);
++	switch (h->fast_ret) {
++	case 'v': break;
++	case 'b': r->rax = rax & 0xff; break;
++	case 'p': if (rax >> 32) die("%s returned a high pointer %#llx", h->name, (unsigned long long)rax);
++		/* fall through */
++	default: r->rax = (uint32_t)rax; break;
++	}
++}
++
+ static g32 bind_entry(struct hfn *f)
+ {
+ 	if (f->kind == 'D') {
+@@ -67,6 +106,7 @@ static g32 bind_entry(struct hfn *f)
+ 		return f->addr;
+ 	}
+ 	if (!f->addr) {
++		if (!generic_calls) plan_fast(f);
+ 		f->idx = nhfn;
+ 		table[nhfn++] = f;
+ 		f->addr = make_stub(f->idx);
+@@ -312,7 +352,7 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
+ 	// libc, then publish any error to cached guest pointers on return.
+ 	if (guest_errno_slot) errno = *guest_errno_slot;
+ 	switch (h->kind) {
+-	case 'G': call_generic(h, args, r); break;
++	case 'G': if (h->fast) call_fast(h, args, r); else call_generic(h, args, r); break;
+ 	case 'R': ((rawfn)h->fn)(args, r); break;
+ 	case 'M': cur_idx = idx; call_missing(args, r); break;
+ 	case 'C': ((void (*)(struct hfn *, uint32_t *, struct hres *))h->fn)(h, args, r); break;
+@@ -323,6 +363,8 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
+ 
+ void thunks_init(void)
+ {
++	const char *off = getenv("MAC32_GENERIC_CALLS");
++	generic_calls = off && !strcmp(off, "1");
+ 	thunks_libc_init();
+ 	thunks_malloc_zones_init();
+ 	thunks_pthread_init();
+diff --git a/src/thunks.h b/src/thunks.h
+index 8d3fe71..84a84eb 100644
+--- a/src/thunks.h
++++ b/src/thunks.h
+@@ -14,6 +14,11 @@ struct hfn {
+ 	g32 addr;		// stub or data address once bound
+ 	uint32_t idx;
+ 	uint8_t gl;		// an OpenGL/GLU call: needs a current context
++	uint8_t fast;		// G: only 32-bit integer and pointer arguments (fast_n of them), set when bound
++	uint8_t fast_n;
++	uint8_t fast_sext;	// G: bit k set when argument k is sign-extended (i)
++	uint8_t fast_obj;	// G: bit k set when argument k is a host object handle (o)
++	char fast_ret;		// G: the return code (v, i, u, p, b)
+ };
+ 
+ #define G(n, f, s) { .name = n, .kind = 'G', .fn = (void *)(f), .sig = s }
+diff --git a/tests/fast_calls.c b/tests/fast_calls.c
+new file mode 100644
+index 0000000..9697fb7
+--- /dev/null
++++ b/tests/fast_calls.c
+@@ -0,0 +1,36 @@
++// Host calls on the direct path (hostcall_dispatch, call_fast): integer, pointer and
++// host object arguments in order, pointer results (NULL too), and int results.
++#include <string.h>
++#include <ctype.h>
++#include <stdio.h>
++extern int CGLChoosePixelFormat(const int *attributes, void **pixel_format, int *count);
++extern int CGLCreateContext(void *pixel_format, void *share, void **context);
++extern int CGLSetCurrentContext(void *context);
++extern void *CGLGetCurrentContext(void);
++extern int CGLLockContext(void *context);
++extern int CGLUnlockContext(void *context);
++enum { kCGLPFAAccelerated = 73 };
++
++int main(void)
++{
++	char s[] = "abcabc";
++	if (strchr(s, 'c') != s + 2 || strrchr(s, 'c') != s + 5) return 1;
++	if (strchr(s, 'z') != NULL) return 2;
++	unsigned char b[8] = { 1, 2, 0xf0, 4, 5, 6, 7, 8 };
++	if (memchr(b, 0xf0, sizeof b) != b + 2 || memchr(b, 9, sizeof b) != NULL) return 3;
++	if (memset(b, 0x7f, 3) != b || b[0] != 0x7f || b[2] != 0x7f || b[3] != 4) return 4;
++	if (toupper('q') != 'Q' || toupper(EOF) != EOF) return 5;
++	if (memcmp("abd", "abc", 3) <= 0 || memcmp("abc", "abd", 3) >= 0) return 6;
++
++	const int attributes[] = { kCGLPFAAccelerated, 0 };
++	void *format = 0, *context = 0;
++	int count = 0;
++	if (CGLChoosePixelFormat(attributes, &format, &count) || !format) return 7;
++	if (CGLCreateContext(format, 0, &context) || !context) return 8;
++	if (CGLSetCurrentContext(context) || CGLGetCurrentContext() != context) return 9;
++	// the context lock is recursive
++	if (CGLLockContext(context) || CGLLockContext(context)) return 10;
++	if (CGLUnlockContext(context) || CGLUnlockContext(context)) return 11;
++	if (CGLSetCurrentContext(0) || CGLGetCurrentContext() != 0) return 12;
++	return 0;
++}

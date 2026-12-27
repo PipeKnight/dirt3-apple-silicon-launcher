@@ -13,6 +13,25 @@ Aim for 60 FPS or better on the base Apple M4 with the existing Mac edition, and
 
 The Steam profile shows `glReadPixels` reaching Metal through Apple's OpenGL renderer, including a command-buffer wait. Earlier samples also found the game's `WinMain` thread waiting for the OpenGL worker queue in `glGetBufferParameteriv`. These observations identify places to measure in slow frames. They do not establish which wait dominates the current build. [Detailed benchmark notes](findings.md#frame-pacing-in-the-aspen-benchmark)
 
+## Call overhead in 1.0.0
+
+The [i386 benchmark](tests/bridge_bench.c) checks three operations in a tight loop on an Apple M4 (Mac16,1), macOS 15.7.7 (24G720), under Rosetta. Each operation checks its result. Both variants use the same release runtime and thread slot layout. A selects `MAC32_GENERIC_CALLS=1` and `MAC32_HOSTCALLS=1`; B uses the new defaults.
+
+| Operation | A, ns/call | B, ns/call | Change |
+|---|---:|---:|---:|
+| `memchr`, last of 16 bytes | 67.056 | 51.741 | −22.84% |
+| `memcpy`, 64 bytes | 67.542 | 6.366 | −90.58% |
+| `pthread_getspecific`, live key | 48.852 | 2.847 | −94.17% |
+
+Eight fresh processes ran in ABBA, then BAAB order. Each process warmed up once and recorded eight batches of 262,144 calls per operation. The table shows the median of the four process medians per variant, including loop and result-check time. These measurements describe individual calls; a race also spends time in rendering and other game code.
+
+To check the [recorded timings](tests/bridge-m4.csv), or repeat the test with your own build:
+
+```sh
+python3 tests/bridge_bench.py tests/bridge-m4.csv
+python3 tests/bridge_bench.py --runtime "$runtime" "$build_dir/measure.csv"
+```
+
 ## 1. Profile the existing renderer
 
 - Use the shipped runtime as control. Repeat Aspen route 0 with eight cars at 1280 × 720 and at the current 1512 × 982 windowed profile. Check the game's results XML for effective settings, especially VSync, MSAA, shadows, mirrors and the worker map.

@@ -1,0 +1,17 @@
+mac32-feral-entrypoint.patch
+mac32-startup-memory.patch
+mac32-display-and-dualsense.patch
+mac32-steam-cloud.patch
+mac32-modern-gamepads.patch
+mac32-gpu-frame-time.patch
+mac32-stadia-rumble.patch
+mac32-language-preferences.patch
+mac32-dirt3-audio-haptics.patch
+mac32-dirt3-dualsense-feedback.patch
+mac32-dirt3-steam-saves.patch
+mac32-thread-errno.patch
+mac32-direct-calls.patch
+mac32-thread-slots.patch
+mac32-guest-fast-calls.patch
+mac32-callback-errno.patch
+mac32-dirt3-fullscreen.patch

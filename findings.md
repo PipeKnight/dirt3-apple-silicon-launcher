@@ -528,3 +528,15 @@ The runtime now gives each game thread a writable error slot in the space alread
 In two instrumented runs with copies of the same Steam profile, all three opening voice clips returned `-128` before the fix and opened successfully afterwards. The DiRT Tour introduction and the co-driver calls in Finland, Mutanen were audible after the change. The standalone edition still needs a listening test.
 
 `tests/errno_i386.c` reproduces the stale error on the v0.8.0 runtime and checks per-thread storage and cached pointers. `tests/audio_graph_i386.c` checks mono and stereo sample transfer through the audio graph independently of the decoder.
+
+## Runtime changes in 1.0.0
+
+Three patches adapt Jayson Virissimo’s GPL-3.0-or-later work to the mac32 revision used in v0.8.1:
+
+1. [Direct calls](https://github.com/jaysonvirissimo/mac32/commit/0fa85a362842e7426b4ff723e8c0ed5faa1e9bcc). The runtime classifies each eligible function when it binds the symbol. It can pass up to six integer, pointer or object arguments in registers. Sign extension, object handles and return types follow the existing bridge. Floating-point, stack and other unsupported signatures still use the general dispatcher.
+2. [Thread slots](https://github.com/jaysonvirissimo/mac32/commit/2e30c1aa095a7b3a4b8a1ee17fe46de0674d1b36). The i386 and x86-64 sides index the same thread-specific storage with different strides. Doubling a native key lets a 32-bit caller access its own value at the correct offset. The runtime keeps track of which keys belong to the game.
+3. [Guest functions](https://github.com/jaysonvirissimo/mac32/commit/0d75a23a11412c3610b1c701a4e75c9cd0f0f7f1). Common memory operations and thread lookups run in the i386 library. This avoids switching execution modes for each small copy or lookup. Checked copies that exceed the destination size still reach the host’s bounds check.
+
+The [callback test](tests/callback_errno_i386.c) covers `pthread_once` with the first call to `__error()` inside the callback, then repeats the check with the address already cached. It checks the failed `close(-1)` and the final write through the guest pointer. A synchronous callback shares the calling thread’s error state. An outermost entry restores the native caller’s state on return.
+
+For comparison, set `MAC32_GENERIC_CALLS=1` to select the original dispatcher or `MAC32_HOSTCALLS=1` to route memory and thread functions through the host. Both switches can be combined for one process. `MAC32_HOST_MEMORY=1` limits the latter change to memory operations. `MAC32_NO_THREAD_SLOTS=1` is for testing the old key layout; it disables the i386 thread shortcuts and is unsuitable for callers with inline thread storage access.

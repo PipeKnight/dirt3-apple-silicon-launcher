@@ -1,8 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
+app_only=false
+if [[ ${1:-} == --app-only ]]; then
+    app_only=true
+    shift
+fi
 if [[ $# != 2 ]]; then
-    printf 'Usage: %s /path/to/built/mac32 /path/to/llvm-project\n' "$0" >&2
+    printf 'Usage: %s [--app-only] /path/to/built/mac32 /path/to/llvm-project\n' "$0" >&2
     exit 2
 fi
 project="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -14,50 +19,40 @@ mkdir -p "$project/local"
 output="$(mktemp -d "$project/local/release.XXXXXX")"
 
 # Bundle the exact source and build scripts for the distributed binaries.
-source="$output/source/DiRT-3-Launcher-source"
-mkdir -p "$source/mac32" "$source/project"
-git -C "$runtime" archive "$revision" | tar -xf - -C "$source/mac32"
-# The staging directory is inside this repository. Stop Git's search there
-# so it applies upstream-relative paths to the extracted tree.
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-feral-entrypoint.patch" \
-    "$project/patches/mac32-startup-memory.patch" \
-    "$project/patches/mac32-display-and-dualsense.patch" \
-    "$project/patches/mac32-steam-cloud.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-modern-gamepads.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-gpu-frame-time.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-stadia-rumble.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-language-preferences.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-dirt3-audio-haptics.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-dirt3-dualsense-feedback.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-dirt3-steam-saves.patch"
-GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
-    "$project/patches/mac32-thread-errno.patch"
-while IFS= read -r -d '' file; do
-    cmp -s "$file" "$runtime/${file#"$source/mac32/"}" || {
-        printf 'Runtime source differs from the release patches: %s\n' "${file#"$source/mac32/"}" >&2
+if ! "$app_only"; then
+    source="$output/source/DiRT-3-Launcher-source"
+    mkdir -p "$source/mac32" "$source/project"
+    git -C "$runtime" archive "$revision" | tar -xf - -C "$source/mac32"
+    # The staging directory is inside this repository. Stop Git's search there
+    # so it applies upstream-relative paths to the extracted tree.
+    while IFS= read -r patch; do
+        GIT_CEILING_DIRECTORIES="$source" git -C "$source/mac32" apply \
+            "$project/patches/$patch"
+    done < "$project/patches/series"
+    while IFS= read -r -d '' file; do
+        cmp -s "$file" "$runtime/${file#"$source/mac32/"}" || {
+            printf 'Runtime source differs from the release patches: %s\n' "${file#"$source/mac32/"}" >&2
+            exit 1
+        }
+    done < <(find "$source/mac32" -type f -print0)
+    # Do not publish local build products, logs or interpreter caches.
+    git -C "$project" ls-files -z -- launcher patches tests |
+        tar --no-mac-metadata --no-xattrs -cf - -C "$project" --null -T - |
+        tar -xf - -C "$source/project"
+    cp "$project/README.md" "$project/PORTING-GUIDE.md" "$project/findings.md" "$project/PERFORMANCE.md" "$project/LICENSE" "$project/probe.py" \
+        "$project/Play DiRT 3.command" "$project/recomplauncher.json" "$source/project/"
+    if [[ "$(git -C "$llvm" rev-parse HEAD)" != 6009708b4367171ccdbf4b5905cb6a803753fe18 ||
+          -n "$(git -C "$llvm" status --porcelain)" ]]; then
+        printf 'Use a clean llvmorg-17.0.6 checkout from the mac32 build instructions.\n' >&2
         exit 1
-    }
-done < <(find "$source/mac32" -type f -print0)
-cp -R "$project/launcher" "$project/patches" "$project/tests" "$source/project/"
-cp "$project/README.md" "$project/PORTING-GUIDE.md" "$project/findings.md" "$project/PERFORMANCE.md" "$project/LICENSE" "$project/probe.py" \
-    "$project/Play DiRT 3.command" "$project/recomplauncher.json" "$source/project/"
-if [[ "$(git -C "$llvm" rev-parse HEAD)" != "$(git -C "$llvm" rev-parse llvmorg-17.0.6^{commit})" ||
-      -n "$(git -C "$llvm" status --porcelain)" ]]; then
-    printf 'Use a clean llvmorg-17.0.6 checkout from the mac32 build instructions.\n' >&2
-    exit 1
+    fi
+    mkdir -p "$source/llvm-project/libcxx"
+    cp -R "$llvm/cmake" "$llvm/runtimes" "$llvm/libcxxabi" "$llvm/libunwind" "$llvm/LICENSE.TXT" "$source/llvm-project/"
+    cp -R "$llvm/libcxx/include" "$llvm/libcxx/src" "$source/llvm-project/libcxx/"
+    tar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+        --uid 0 --gid 0 --uname '' --gname '' \
+        -czf "$output/DiRT-3-Launcher-source.tar.gz" -C "$output/source" DiRT-3-Launcher-source
 fi
-mkdir -p "$source/llvm-project/libcxx"
-cp -R "$llvm/cmake" "$llvm/runtimes" "$llvm/libcxxabi" "$llvm/libunwind" "$llvm/LICENSE.TXT" "$source/llvm-project/"
-cp -R "$llvm/libcxx/include" "$llvm/libcxx/src" "$source/llvm-project/libcxx/"
-tar -czf "$output/DiRT-3-Launcher-source.tar.gz" -C "$output/source" DiRT-3-Launcher-source
 
 stage="$output/disk"
 app="$stage/DiRT 3 Launcher.app"
@@ -73,10 +68,13 @@ cp "$runtime/Mac32.app/Contents/Info.plist" "$helper/Contents/Info.plist"
     -c 'Add :GCSupportedGameControllers:0 dict' \
     -c 'Add :GCSupportedGameControllers:0:ProfileName string ExtendedGamepad' "$helper/Contents/Info.plist"
 cp "$runtime/mac32" "$helper/Contents/MacOS/mac32"
+# Remove linker debug map entries containing the builder's absolute paths.
+/usr/bin/strip -S "$helper/Contents/MacOS/mac32"
 for library in libmac32rt libmac32cxx libmac32cxx2 libmac32ios; do
     cp "$runtime/guest/$library.dylib" "$helper/Contents/MacOS/guest/"
 done
 cp "$runtime/COPYING" "$runtime/NOTICE" "$runtime/third_party/LICENSE-Steamworks.NET.txt" "$app/Contents/Resources/"
+cp "$project/launcher/RuntimeCredits.txt" "$app/Contents/Resources/"
 cp "$llvm/LICENSE.TXT" "$app/Contents/Resources/LICENSE-LLVM.txt"
 xcrun swiftc -swift-version 6 -target arm64-apple-macos15.0 -O \
     -module-cache-path "$output/swift-cache" \
@@ -88,6 +86,10 @@ done
 codesign --force --sign - --options runtime --entitlements "$project/launcher/runtime.entitlements" "$helper"
 codesign --force --sign - --options runtime "$app"
 codesign --verify --deep --strict "$app"
+if "$app_only"; then
+    printf '\nApplication: %s\n' "$app"
+    exit 0
+fi
 
 recomp_stage="$output/recomplauncher"
 mkdir -p "$recomp_stage"
