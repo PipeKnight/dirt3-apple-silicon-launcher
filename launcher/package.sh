@@ -35,7 +35,10 @@ if ! "$app_only"; then
             exit 1
         }
     done < <(find "$source/mac32" -type f -print0)
-    cp -R "$project/launcher" "$project/patches" "$project/tests" "$source/project/"
+    # Do not publish local build products, logs or interpreter caches.
+    git -C "$project" ls-files -z -- launcher patches tests |
+        tar --no-mac-metadata --no-xattrs -cf - -C "$project" --null -T - |
+        tar -xf - -C "$source/project"
     cp "$project/README.md" "$project/PORTING-GUIDE.md" "$project/findings.md" "$project/PERFORMANCE.md" "$project/LICENSE" "$project/probe.py" \
         "$project/Play DiRT 3.command" "$project/recomplauncher.json" "$source/project/"
     if [[ "$(git -C "$llvm" rev-parse HEAD)" != 6009708b4367171ccdbf4b5905cb6a803753fe18 ||
@@ -46,7 +49,9 @@ if ! "$app_only"; then
     mkdir -p "$source/llvm-project/libcxx"
     cp -R "$llvm/cmake" "$llvm/runtimes" "$llvm/libcxxabi" "$llvm/libunwind" "$llvm/LICENSE.TXT" "$source/llvm-project/"
     cp -R "$llvm/libcxx/include" "$llvm/libcxx/src" "$source/llvm-project/libcxx/"
-    tar -czf "$output/DiRT-3-Launcher-source.tar.gz" -C "$output/source" DiRT-3-Launcher-source
+    tar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+        --uid 0 --gid 0 --uname '' --gname '' \
+        -czf "$output/DiRT-3-Launcher-source.tar.gz" -C "$output/source" DiRT-3-Launcher-source
 fi
 
 stage="$output/disk"
