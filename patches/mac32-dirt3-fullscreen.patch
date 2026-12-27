@@ -1,0 +1,71 @@
+--- a/src/objc.m
++++ b/src/objc.m
+@@ -1968,6 +1968,60 @@
+ 	else dispatch_async(dispatch_get_main_queue(), set);
+ }
+ 
++// On a notched display AppKit can lower the full desktop-sized Feral
++// window without shortening it. Ask AppKit to fit it to the same screen.
++static bool dirt3_shifted_frame(NSRect frame, NSRect target, CGFloat reserved)
++{
++	CGFloat drop = NSMinY(target) - NSMinY(frame);
++	return NSEqualSizes(frame.size, target.size) && NSMinX(frame) == NSMinX(target)
++		&& drop > 0 && drop <= reserved;
++}
++
++static void dirt3_watch_fullscreen(void)
++{
++	if (!dirt3_version_patch_active() ||
++	    strcmp(getenv("MAC32_DIRT3_WINDOW_MODE") ?: "", "fullscreen")) return;
++	static char key;
++	NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++	[center addObserverForName:NSWindowWillEnterFullScreenNotification object:nil queue:nil
++	    usingBlock:^(NSNotification *note) {
++		NSWindow *window = note.object;
++		if (!NSThread.isMainThread || !window) return;
++		Class cls = object_getClass(window);
++		while (cls && strcmp(class_getName(cls), "FeralWindow")) cls = class_getSuperclass(cls);
++		if (!cls) return;
++		objc_setAssociatedObject(window, &key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++		NSScreen *screen = window.screen;
++		if (!screen || screen != NSScreen.screens.firstObject || screen.safeAreaInsets.top <= 0 ||
++		    !NSEqualRects(window.frame, screen.frame)) return;
++		CGFloat reserved = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
++		// AppKit can replace the NSScreen instance during the Space change.
++		NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
++		if (reserved <= 0 || !display.unsignedIntValue) return;
++		NSArray *state = @[display, [NSValue valueWithRect:screen.frame], @(reserved)];
++		objc_setAssociatedObject(window, &key, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++	}];
++	[center addObserverForName:NSWindowDidEnterFullScreenNotification object:nil queue:nil
++	    usingBlock:^(NSNotification *note) {
++		NSWindow *window = note.object;
++		if (!NSThread.isMainThread || !window) return;
++		NSArray *state = objc_getAssociatedObject(window, &key);
++		if (!state) return;
++		dispatch_async(dispatch_get_main_queue(), ^{
++			if (objc_getAssociatedObject(window, &key) != state) return;
++			objc_setAssociatedObject(window, &key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++			NSRect target = [state[1] rectValue];
++			NSScreen *screen = window.screen;
++			if (!NSApp.active || !window.visible || !window.mainWindow ||
++			    !(window.styleMask & NSWindowStyleMaskFullScreen) || screen != NSScreen.screens.firstObject ||
++			    ![state[0] isEqual:screen.deviceDescription[@"NSScreenNumber"]] ||
++			    !NSEqualRects(screen.frame, target) || screen.safeAreaInsets.top <= 0 ||
++			    !dirt3_shifted_frame(window.frame, target, [state[2] doubleValue])) return;
++			[window setFrameOrigin:target.origin];
++		});
++	}];
++}
++
+ // Called just before the program's own code runs. Creating NSApp with a
+ // regular activation policy this early is what lets the program's windows
+ // reach the screen (see mac32_become_foreground). Use the program's own
+@@ -1986,6 +2040,7 @@
+ 	[c sharedApplication];
+ 	[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+ 	LOG("objc: NSApp is a %s\n", class_getName(object_getClass(NSApp)));
++	dirt3_watch_fullscreen();
+ }
+ 
+ void thunks_objc_init(void)

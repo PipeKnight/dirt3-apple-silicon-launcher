@@ -1,0 +1,33 @@
+Keep the per-thread Vorbis fix and propagate writes across synchronous
+callbacks, including the first __error() in a callback. See also
+https://github.com/jaysonvirissimo/mac32/commit/4f40f38
+
+--- a/src/cpu.c
++++ b/src/cpu.c
+@@ -3,6 +3,7 @@
+ #include "mac32.h"
+ #include <string.h>
+ #include <stdarg.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <unistd.h>
+@@ -214,8 +215,17 @@
+ 
+ uint64_t gcallv(g32 fn, int nargs, const uint32_t *args, double *st0)
+ {
++	int *native = &errno;
++	int saved = *native;
++	bool nested = cpu_tsd_get() != 0;
+ 	g32 esp = arg_area(nargs);
+ 	if (nargs) memcpy(G2H(esp), args, 4 * (size_t)nargs);
+-	return call32(fn, esp, st0);
++	// The callback may request its errno address for the first time.
++	// Initialize native errno even when there is no guest pointer yet.
++	*native = saved;
++	if (nested && guest_errno_slot) *guest_errno_slot = saved;
++	uint64_t result = call32(fn, esp, st0);
++	*native = nested && guest_errno_slot ? *guest_errno_slot : saved;
++	return result;
+ }
+ 

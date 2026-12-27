@@ -18,6 +18,12 @@ Codemasters developed DiRT 3. Feral Interactive developed and published the Mac 
 
 On an Apple M4 running macOS 15.7.7, the standalone edition completed a single-player rally and reloaded a saved profile. The Steam edition ran a Finland Time Trial with keyboard controls and completed the Aspen benchmark. [Compatibility notes](findings.md) · [Steam test results](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/releases/tag/v0.2.0)
 
+## What's new in 1.0.0
+
+The launcher now handles common memory and thread operations directly in 32-bit code and takes a shorter path for many calls into macOS. These changes, adapted from [Jayson Virissimo’s work on mac32](findings.md#runtime-changes-in-100), apply automatically. They preserve your graphics settings and save locations.
+
+On MacBook displays with a camera housing, the launcher also checks the position of the game window after macOS finishes switching to full screen. If the bottom edge has slipped off the display, the launcher asks macOS to bring it back into view.
+
 ## Install and play
 
 1. Download `DiRT-3-Launcher-macOS-arm64.dmg`, open it and drag **DiRT 3 Launcher.app** into **Applications**.
@@ -84,7 +90,7 @@ After a Steam game-language change, DiRT 3 may ask you to quit and relaunch once
 
 If the launcher reports that no compatibility profile matched, check the build of your Mac copy. Profile selection checks the instructions the runtime needs to patch. Executables with different SHA-256 hashes can use the same profile when those instructions match.
 
-If you hear music and engine sounds but no narrator or co-driver, update to **v0.8.1** or later and relaunch the game. You can keep your current profile. [Voice playback fix](findings.md#narrator-and-co-driver-speech)
+If you hear music and engine sounds but no narrator or co-driver, update to **v0.8.1** or later and relaunch the game. You can keep your current profile. Version 1.0.0 keeps the [voice playback fix](findings.md#narrator-and-co-driver-speech) and preserves the thread’s error value across synchronous callbacks.
 
 **Show Logs** reveals the latest launcher session log in Finder, even after reopening the launcher. When [reporting an issue](https://github.com/PipeKnight/dirt3-apple-silicon-launcher/issues), include your Mac model, macOS version, game edition and build number. Share relevant log lines after removing account identifiers and personal paths.
 
@@ -122,18 +128,9 @@ llvm="$build_dir/llvm-project"
 
 git clone https://github.com/Shagulka/mac32.git "$runtime"
 git -C "$runtime" checkout --detach dcfed5b9ad1ca1356bddd39ac6a26e564d536c28
-git -C "$runtime" apply "$PWD/patches/mac32-feral-entrypoint.patch" \
-  "$PWD/patches/mac32-startup-memory.patch" \
-  "$PWD/patches/mac32-display-and-dualsense.patch" \
-  "$PWD/patches/mac32-steam-cloud.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-modern-gamepads.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-gpu-frame-time.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-stadia-rumble.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-language-preferences.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-dirt3-audio-haptics.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-dirt3-dualsense-feedback.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-dirt3-steam-saves.patch"
-git -C "$runtime" apply "$PWD/patches/mac32-thread-errno.patch"
+while IFS= read -r patch; do
+  git -C "$runtime" apply "$PWD/patches/$patch" || exit 1
+done < patches/series
 LLVM="$llvm" "$runtime/tools/get-llvm.sh"
 
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
@@ -145,31 +142,26 @@ launcher/package.sh "$runtime" "$llvm"
 
 The packaging script creates the app, standalone DMG, RecompLauncher ZIP, corresponding source archive and `SHA256SUMS` under `local/`. The ZIP contains the signed app and `recomplauncher.json` at its root. The source archive includes the patched mac32 tree, the LLVM sources used by the guest libraries and the launcher source under `project/launcher/`.
 
+To rebuild offline from `DiRT-3-Launcher-source.tar.gz`, extract it to a path without spaces. From `DiRT-3-Launcher-source/`, run the following commands. The included mac32 sources already have all patches applied.
+
+```sh
+export LLVM="$PWD/llvm-project"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+make -C mac32 -j6 CC="/usr/bin/clang -isysroot $(xcrun --show-sdk-path)" mac32
+make -C mac32 -j6 app
+bash project/tests/runtime.sh "$PWD/mac32"
+bash project/launcher/package.sh --app-only "$PWD/mac32" "$LLVM"
+```
+
 <details>
 <summary>Run the runtime tests</summary>
 
 Run the tests from a logged-in macOS session so the OpenGL fixture can create a graphics context.
 
-The DualSense fixture replays synthetic motion data and checks mixed trigger modes, stale data and USB/Bluetooth report encoding. It can run without the game or controller.
+The DualSense fixture replays synthetic motion data and checks mixed trigger modes, stale data and USB/Bluetooth report encoding. The i386 tests run with both optimizations enabled, then with each fallback and both fallbacks together. No game or controller is required.
 
 ```sh
-clang -I "$runtime/src" tests/dualsense_feedback.m "$runtime/src/dirt3_trigger_model.c" \
-  "$runtime/src/dirt3_audio_haptics.c" -framework Foundation -framework AppKit \
-  -framework IOKit -lz -o "$build_dir/dualsense-feedback"
-"$build_dir/dualsense-feedback"
-```
-
-```sh
-"$runtime/mac32" --selftest "$runtime/guest/selftest.dylib"
-(
-  set -e
-  for fixture in tests/*_i386.c; do
-    executable="$build_dir/$(basename "$fixture" .c)"
-    /usr/bin/clang -target i386-apple-macos10.9 -fblocks -fno-builtin -fno-stack-protector \
-      -nostdlib -Wl,-undefined,dynamic_lookup "$fixture" "$runtime/guest/libSystem.tbd" -o "$executable"
-    "$runtime/mac32" "$executable"
-  done
-)
+bash tests/runtime.sh "$runtime"
 ```
 
 </details>
