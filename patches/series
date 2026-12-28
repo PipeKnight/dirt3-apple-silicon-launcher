@@ -15,3 +15,4 @@ mac32-thread-slots.patch
 mac32-guest-fast-calls.patch
 mac32-callback-errno.patch
 mac32-dirt3-fullscreen.patch
+mac32-dirt3-liveries.patch

@@ -70,6 +70,7 @@ private struct LaunchOptions {
     var skipVideos: Bool
     var adaptiveTriggers: Bool
     var saves: Saves = .original
+    var liveries = true
 
     static func saved() -> Self {
         let defaults = UserDefaults.standard
@@ -89,13 +90,15 @@ private struct LaunchOptions {
         case "--no-adaptive-triggers": adaptiveTriggers = false
         case "--steam-save-backups": saves = .backups
         case "--import-steam-saves": saves = .importSteam
+        case "--no-liveries": liveries = false
         default: throw LaunchError.invalidOption(argument)
         }
     }
 }
 
 private func gameProcess(for game: URL, options: LaunchOptions) throws -> Process {
-    if isSteamGame(game), NSRunningApplication.runningApplications(withBundleIdentifier: steamIdentifier).isEmpty {
+    let steam = isSteamGame(game)
+    if steam, NSRunningApplication.runningApplications(withBundleIdentifier: steamIdentifier).isEmpty {
         throw LaunchError.missingSteam
     }
     let runtime = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Mac32.app/Contents/MacOS/mac32")
@@ -105,20 +108,26 @@ private func gameProcess(for game: URL, options: LaunchOptions) throws -> Proces
     child.executableURL = runtime
     child.arguments = ["-v", game.path]
     var environment = ProcessInfo.processInfo.environment
+    let recompData = environment["RECOMPLAUNCHER"] == "1"
+        ? environment["RECOMPLAUNCHER_DATA"].flatMap { path in
+            path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true) : nil
+        } : nil
     environment.removeValue(forKey: "MAC32_DIRT3_STEAM_SAVES")
     environment.removeValue(forKey: "MAC32_DIRT3_IMPORT_STEAM_SAVES")
-    if isSteamGame(game), options.saves != .original {
-        guard environment["RECOMPLAUNCHER"] == "1",
-              let data = environment["RECOMPLAUNCHER_DATA"], data.hasPrefix("/") else {
-            throw LaunchError.missingRecompData
-        }
-        let storage = URL(fileURLWithPath: data, isDirectory: true)
-            .appendingPathComponent("steam-saves", isDirectory: true)
-        try FileManager.default.createDirectory(at: storage.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if steam, options.saves != .original {
+        guard let recompData else { throw LaunchError.missingRecompData }
+        let storage = recompData.appendingPathComponent("steam-saves", isDirectory: true)
+        try FileManager.default.createDirectory(at: recompData, withIntermediateDirectories: true)
         environment["MAC32_DIRT3_STEAM_SAVES"] = storage.path
         if options.saves == .importSteam {
             environment["MAC32_DIRT3_IMPORT_STEAM_SAVES"] = "1"
         }
+    }
+    environment.removeValue(forKey: "MAC32_DIRT3_LIVERIES")
+    environment.removeValue(forKey: "MAC32_DIRT3_GAME_DATA")
+    if steam, options.liveries, let recompData {
+        environment["MAC32_DIRT3_LIVERIES"] = recompData.appendingPathComponent("liveries").path
+        environment["MAC32_DIRT3_GAME_DATA"] = game.deletingLastPathComponent().appendingPathComponent("Dirt3Data").path
     }
     environment["MAC32_DIRT3_DIRECT"] = "1"
     environment["MAC32_DIRT3_SKIP_STARTUP_VIDEOS"] = options.skipVideos ? "1" : "0"

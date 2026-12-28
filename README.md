@@ -36,7 +36,7 @@ The GitHub download is ad-hoc signed. If macOS says it cannot verify the develop
 
 ### Play from RecompLauncher
 
-Use the macOS ZIP release with RecompLauncher. In **Easy Setup**, drop your existing `DiRT 3 Complete Edition.app` or choose the folder containing it. Setup checks that it is the 32-bit Mac game. **Play** then starts the game directly. For the Steam edition, keep Steam open and signed in.
+Use the macOS ZIP release with RecompLauncher. In **Easy Setup**, drop your existing `DiRT 3 Complete Edition.app` or choose the folder containing it. Easy Setup checks the Mac bundle ID. The launcher then checks for a readable 32-bit game executable. These checks do not verify every game file. **Play** then starts the game directly. For the Steam edition, keep Steam open and signed in.
 
 In the game's RecompLauncher settings you can choose the display mode, skip or play startup videos, and enable or disable DualSense adaptive triggers. The default choices use your existing DiRT 3 Launcher preferences.
 
@@ -47,6 +47,14 @@ In the game's RecompLauncher settings you can choose the display mode, skip or p
 3. Choose **RecompLauncher backups** to play using the imported profiles, or select it from the start to create a fresh profile. After a session, use the game's **Saves** tab in RecompLauncher to view and restore its backups.
 
 Progress in the RecompLauncher copy stays separate from Steam Cloud. **Steam Cloud (original)** returns you to the original Steam profiles and is the default. The DMG launcher and the standalone edition continue to use their existing save locations.
+
+#### Custom liveries on the Mac Steam edition
+
+In RecompLauncher, open **Mods** and install a single-slot livery from [GameBanana](https://gamebanana.com/games/5199), such as [SLASH DRIVE for the Ford RS200](https://gamebanana.com/mods/243076). Start the game and select the matching car and slot. The loader looks for a `cars` folder, including inside a `DiRT 3` wrapper. Only matching PSSG textures for one existing car and slot are supported.
+
+For [RallyGamer](https://www.rallygamer.com/downloads/dirt3/cars/liveries), choose **Open Liveries Folder** in settings and put the ZIP there. Flat ZIPs must contain all four high-resolution textures for one slot. Use **High** vehicle detail. You can also add a folder per pack with the original `cars/models/…` paths.
+
+The first valid pack in name order wins if several replace the same slot. Restart the game after changing packs. Choose **Custom Liveries → Use original liveries** to disable them all. The launcher reads replacements from a temporary folder and leaves the Steam installation unchanged. Use packs from authors you trust.
 
 ## Graphics and startup videos
 
