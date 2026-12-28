@@ -12,7 +12,8 @@
       "role": "game",
       "label": "Your 32-bit Mac copy of DiRT 3 Complete Edition",
       "help": "Drop the game’s .app here, or choose the folder containing it. For Steam, leave Dirt3Data next to the game and keep Steam open when playing.",
-      "formats": [{ "type": "folder" }]
+      "formats": [{ "type": "folder" }],
+      "check": { "mac_bundle_ids": ["com.feralinteractive.dirt3"] }
     }
   ],
   "prepare": {
@@ -20,10 +21,20 @@
     "args": ["--validate-game={input:game}"]
   },
   "start": {
+    "opens": "game",
     "program": ["DiRT 3 Launcher.app/Contents/MacOS/DiRT3Launcher"],
     "args": ["--game={input:game}"]
   },
   "saves": ["{data}/steam-saves"],
+  "folders": { "mods": [{ "path": "{data}/liveries" }] },
+  "mods": {
+    "stores": { "gamebanana": 5199 },
+    "loader": "folder",
+    "starts_with": ["cars"]
+  },
+  "actions": [
+    { "id": "liveries", "label": "Open Liveries Folder", "open": "mods" }
+  ],
   "settings": [
     {
       "id": "window_mode",
@@ -65,6 +76,16 @@
         { "label": "Steam Cloud (original)", "args": [] },
         { "label": "RecompLauncher backups", "args": ["--steam-save-backups"] },
         { "label": "Import from Steam Cloud into RecompLauncher", "args": ["--import-steam-saves"] }
+      ]
+    },
+    {
+      "id": "custom_liveries",
+      "label": "Custom Liveries",
+      "help": "Put livery ZIPs in the liveries folder for the Mac Steam edition. Use High vehicle detail for RallyGamer packs.",
+      "in": "args",
+      "choices": [
+        { "label": "Load installed liveries", "args": [] },
+        { "label": "Use original liveries", "args": ["--no-liveries"] }
       ]
     }
   ],

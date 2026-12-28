@@ -1,0 +1,454 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -9,6 +9,8 @@
+       src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/dirt3_input.m src/dirt3_gamepad.m src/dirt3_window_mode.c src/dirt3_bluetooth_input.m src/legacy.m src/legacy_crypto.c src/cg_thunks.c src/cf_thunks.c src/cf_streams.c src/apple_events.c src/carbon_windows.m src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/dirt3_overlay.m src/dirt3_force_feedback.m src/dirt3_adaptive_triggers.m src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/opencl_bridge.c src/sndmgr.c src/openal.c src/macho.c $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
+ SRC += src/dirt3_audio_haptics.c src/dirt3_trigger_model.c
+ SRC += src/dirt3_steam_saves.m
++SRC += src/dirt3_livery.m
++LDFLAGS += -larchive
+ OBJ = $(patsubst patches/%,build/patches/%.o,$(patsubst src/%,build/%.o,$(SRC)))
+ 
+ all: mac32 guest app
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -275,6 +275,8 @@
+ 			if (access(library, R_OK) == 0) {
+ 				setenv("SteamAppId", "321040", 1);
+ 				setenv("SteamGameId", "321040", 1);
++				extern void dirt3_livery_prepare(const char *, const char *);
++				dirt3_livery_prepare(getenv("MAC32_DIRT3_LIVERIES"), getenv("MAC32_DIRT3_GAME_DATA"));
+ 			}
+ 		}
+ 		argv[i] = exe;
+diff --git a/src/dirt3_livery.h b/src/dirt3_livery.h
+new file mode 100644
+--- /dev/null
++++ b/src/dirt3_livery.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <limits.h>
++
++void dirt3_livery_prepare(const char *archives, const char *game_data);
++const char *dirt3_livery_path(const char *path, char replacement[PATH_MAX]);
+diff --git a/src/dirt3_livery.m b/src/dirt3_livery.m
+new file mode 100644
+index 0000000..32755b3
+--- /dev/null
++++ b/src/dirt3_livery.m
+@@ -0,0 +1,353 @@
++#import <Foundation/Foundation.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "dirt3_livery.h"
++
++// The macOS SDK exposes libarchive's public ABI, but ships no archive.h.
++struct archive;
++struct archive_entry;
++struct archive *archive_read_new(void);
++int archive_read_support_format_zip(struct archive *);
++int archive_read_open_fd(struct archive *, int, size_t);
++int archive_read_next_header(struct archive *, struct archive_entry **);
++int archive_read_data_skip(struct archive *);
++int archive_read_free(struct archive *);
++ssize_t archive_read_data(struct archive *, void *, size_t);
++const char *archive_entry_pathname_utf8(struct archive_entry *);
++int64_t archive_entry_size(struct archive_entry *);
++mode_t archive_entry_filetype(struct archive_entry *);
++
++enum {
++	ArchiveOK = 0, ArchiveEOF = 1, MaxPacks = 32, MaxMembers = 256,
++	MaxTexture = 32 * 1024 * 1024, MaxPack = 64 * 1024 * 1024,
++	MaxSession = 128 * 1024 * 1024, TextureCount = 4,
++	SlotPathSize = sizeof "cars/models/xxx/livery_00",
++};
++static const char *texture_kinds[TextureCount] = { "", "_gr", "_sn", "_tm" };
++static char overlay_root[PATH_MAX];
++static char selected_data[PATH_MAX];
++static char original_data[PATH_MAX];
++
++static BOOL is_car_char(char c)
++{
++	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
++}
++
++static BOOL texture_name(const char *name, const char *quality, char car[4], char slot[3])
++{
++	size_t length = strlen(name);
++	if (length < sizeof "xxx_tex_low_00.pssg" - 1 || length >= 32)
++		return NO;
++	const char *digits = name + length - sizeof "00.pssg" + 1;
++	for (int i = 0; i < 3; ++i)
++		if (!is_car_char(name[i])) return NO;
++	if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9')
++		return NO;
++	snprintf(car, 4, "%.3s", name);
++	snprintf(slot, 3, "%.2s", digits);
++	for (int i = 0; i < TextureCount; ++i) {
++		char expected[32];
++		snprintf(expected, sizeof expected, "%s_tex%s_%s_%s.pssg", car, texture_kinds[i], quality, slot);
++		if (strcmp(name, expected) == 0) return YES;
++	}
++	return NO;
++}
++
++static BOOL texture_slot(const char *path, char slot_path[SlotPathSize])
++{
++	char car[4], slot[3], quality[5], name[32], texture_car[4], name_slot[3];
++	int end = 0;
++	if (sscanf(path, "cars/models/%3[a-z0-9]/livery_%2[0-9]/textures_%4[a-z]/%31[a-z0-9_.]%n",
++	           car, slot, quality, name, &end) != 4 || end == 0 || path[end] ||
++	    (strcmp(quality, "high") != 0 && strcmp(quality, "low") != 0) ||
++	    !texture_name(name, quality, texture_car, name_slot) ||
++	    strcmp(car, texture_car) != 0 || strcmp(slot, name_slot) != 0)
++		return NO;
++	snprintf(slot_path, SlotPathSize, "cars/models/%s/livery_%s", car, slot);
++	return YES;
++}
++
++static NSString *texture_path(NSString *member, BOOL *flat)
++{
++	*flat = ![member containsString:@"/"];
++	if (*flat) {
++		char car[4], slot[3];
++		if (!texture_name(member.UTF8String, "high", car, slot)) return nil;
++		return [NSString stringWithFormat:@"cars/models/%s/livery_%s/textures_high/%@", car, slot, member];
++	}
++	if ([member hasPrefix:@"dirt 3/"])
++		return [member substringFromIndex:[@"dirt 3/" length]];
++	return member;
++}
++
++static NSData *read_texture(struct archive *reader, size_t length)
++{
++	NSMutableData *texture = [NSMutableData dataWithLength:length];
++	char *buffer = texture.mutableBytes;
++	for (size_t read = 0; read < length;) {
++		ssize_t count = archive_read_data(reader, buffer + read, length - read);
++		if (count <= 0) return nil;
++		read += (size_t)count;
++	}
++	char extra;
++	if (archive_read_data(reader, &extra, 1) != 0 || memcmp(buffer, "PSSG", 4) != 0)
++		return nil;
++	return texture;
++}
++
++static NSDictionary<NSString *, NSData *> *read_pack(int fd, NSString **slot_path, size_t *total)
++{
++	struct archive *reader = archive_read_new();
++	if (!reader) return nil;
++	if (archive_read_support_format_zip(reader) != ArchiveOK ||
++	    archive_read_open_fd(reader, fd, 32 * 1024) != ArchiveOK) {
++		archive_read_free(reader);
++		return nil;
++	}
++
++	NSMutableDictionary<NSString *, NSData *> *textures = [NSMutableDictionary dictionary];
++	NSString *slot = nil;
++	BOOL valid = YES, flat_pack = NO;
++	size_t bytes = 0;
++	int status, members = 0;
++	struct archive_entry *entry;
++	while ((status = archive_read_next_header(reader, &entry)) == ArchiveOK) {
++		if (++members > MaxMembers) { valid = NO; break; }
++		const char *raw = archive_entry_pathname_utf8(entry);
++		NSString *name = raw ? [NSString stringWithUTF8String:raw].lowercaseString : nil;
++		if (![name hasSuffix:@".pssg"]) {
++			if (archive_read_data_skip(reader) != ArchiveOK) { valid = NO; break; }
++			continue;
++		}
++		BOOL flat;
++		NSString *relative = texture_path(name, &flat);
++		char target[SlotPathSize];
++		int64_t length = archive_entry_size(entry);
++		if (!relative || !texture_slot(relative.UTF8String, target) ||
++		    archive_entry_filetype(entry) != S_IFREG ||
++		    length < 4 || length > MaxTexture || bytes + (size_t)length > MaxPack || textures[relative]) {
++			valid = NO;
++			break;
++		}
++		NSString *target_slot = [NSString stringWithUTF8String:target];
++		if (slot && (flat_pack != flat || ![target_slot isEqualToString:slot])) {
++			valid = NO;
++			break;
++		}
++		slot = target_slot;
++		flat_pack = flat;
++		NSData *texture = read_texture(reader, (size_t)length);
++		if (!texture) { valid = NO; break; }
++		textures[relative] = texture;
++		bytes += (size_t)length;
++	}
++	archive_read_free(reader);
++	if (!valid || status != ArchiveEOF || !slot || (flat_pack && textures.count != TextureCount))
++		return nil;
++	*slot_path = slot;
++	*total = bytes;
++	return textures;
++}
++
++static int open_package_texture(int package, NSString *entry)
++{
++	int directory = dup(package);
++	if (directory < 0) return -1;
++	for (NSString *part in entry.stringByDeletingLastPathComponent.pathComponents) {
++		int child = openat(directory, part.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++		close(directory);
++		if (child < 0) return -1;
++		directory = child;
++	}
++	int fd = openat(directory, entry.lastPathComponent.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++	close(directory);
++	return fd;
++}
++
++static NSData *read_package_texture(int fd, size_t remaining)
++{
++	struct stat st;
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4 ||
++	    st.st_size > MaxTexture || (size_t)st.st_size > remaining)
++		return nil;
++	NSMutableData *texture = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
++	char *buffer = texture.mutableBytes;
++	for (size_t stored = 0; stored < texture.length;) {
++		ssize_t count = read(fd, buffer + stored, texture.length - stored);
++		if (count < 0 && errno == EINTR) continue;
++		if (count <= 0) return nil;
++		stored += (size_t)count;
++	}
++	char extra;
++	if (read(fd, &extra, 1) != 0 || memcmp(buffer, "PSSG", 4) != 0)
++		return nil;
++	return texture;
++}
++
++static NSDictionary<NSString *, NSData *> *read_package_folder(NSFileManager *files, NSString *path, int package,
++                                                              NSString **slot_path, size_t *total)
++{
++	NSDirectoryEnumerator<NSString *> *entries = [files enumeratorAtPath:path];
++	NSMutableDictionary<NSString *, NSData *> *textures = [NSMutableDictionary dictionary];
++	NSString *slot = nil;
++	size_t bytes = 0;
++	int members = 0;
++	for (NSString *entry in entries) {
++		if (++members > MaxMembers) return nil;
++		if (![[entry.pathExtension lowercaseString] isEqualToString:@"pssg"]) continue;
++		BOOL flat;
++		NSString *relative = texture_path(entry.lowercaseString, &flat);
++		char target[SlotPathSize];
++		if (flat || !relative || !texture_slot(relative.UTF8String, target) || textures[relative])
++			return nil;
++		NSString *target_slot = [NSString stringWithUTF8String:target];
++		if (slot && ![target_slot isEqualToString:slot]) return nil;
++		slot = target_slot;
++		int fd = open_package_texture(package, entry);
++		if (fd < 0) return nil;
++		NSData *texture = read_package_texture(fd, MaxPack - bytes);
++		close(fd);
++		if (!texture) return nil;
++		textures[relative] = texture;
++		bytes += texture.length;
++	}
++	if (!slot) return nil;
++	*slot_path = slot;
++	*total = bytes;
++	return textures;
++}
++
++static BOOL textures_exist(NSDictionary<NSString *, NSData *> *textures)
++{
++	NSString *root = [NSString stringWithUTF8String:original_data];
++	for (NSString *name in textures) {
++		struct stat info;
++		NSString *file = [root stringByAppendingPathComponent:name];
++		if (stat(file.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode))
++			return NO;
++	}
++	return YES;
++}
++
++static BOOL stage_pack(NSFileManager *files, NSString *root, NSString *slot, NSDictionary<NSString *, NSData *> *textures)
++{
++	for (NSString *name in textures) {
++		NSString *path = [root stringByAppendingPathComponent:name];
++		NSString *folder = path.stringByDeletingLastPathComponent;
++		if (![files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL] ||
++		    ![textures[name] writeToFile:path options:NSDataWritingAtomic error:NULL]) {
++			[files removeItemAtPath:[root stringByAppendingPathComponent:slot] error:NULL];
++			return NO;
++		}
++	}
++	return YES;
++}
++
++static void remove_overlay(void)
++{
++	@autoreleasepool {
++		NSString *directory = [NSString stringWithUTF8String:overlay_root];
++		[[NSFileManager defaultManager] removeItemAtPath:directory error:NULL];
++	}
++}
++
++void dirt3_livery_prepare(const char *packages, const char *game_data)
++{
++	if (!packages || packages[0] != '/' || !game_data ||
++	    strlcpy(selected_data, game_data, sizeof selected_data) >= sizeof selected_data ||
++	    !realpath(game_data, original_data))
++		return;
++	@autoreleasepool {
++		NSFileManager *files = [NSFileManager defaultManager];
++		NSString *source = [NSString stringWithUTF8String:packages];
++		if (!source) return;
++		NSArray<NSString *> *names = [[files contentsOfDirectoryAtPath:source error:NULL] sortedArrayUsingSelector:@selector(compare:)];
++		NSMutableSet<NSString *> *installed = [NSMutableSet set];
++		size_t used = 0;
++		int attempted = 0;
++		for (NSString *name in names) {
++			@autoreleasepool {
++				NSString *path = [source stringByAppendingPathComponent:name];
++				int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++				if (fd < 0) continue;
++				struct stat st;
++				if (fstat(fd, &st) != 0) {
++					close(fd);
++					continue;
++				}
++				BOOL folder = S_ISDIR(st.st_mode);
++				BOOL zip = S_ISREG(st.st_mode) && [name.pathExtension.lowercaseString isEqualToString:@"zip"];
++				if (!folder && !zip) {
++					close(fd);
++					continue;
++				}
++				if (attempted++ >= MaxPacks) {
++					close(fd);
++					fprintf(stderr, "[dirt3-livery] Skipped the remaining files after checking %d packs.\n", MaxPacks);
++					break;
++				}
++				NSString *slot = nil;
++				size_t bytes = 0;
++				NSDictionary *textures = nil;
++				if (folder)
++					textures = read_package_folder(files, path, fd, &slot, &bytes);
++				else if (st.st_size <= MaxPack)
++					textures = read_pack(fd, &slot, &bytes);
++				close(fd);
++				if (!textures || !textures_exist(textures)) {
++					fprintf(stderr, "[dirt3-livery] Skipped %s: expected textures for one installed car and slot.\n", name.UTF8String);
++					continue;
++				}
++				if ([installed containsObject:slot] || used + bytes > MaxSession) {
++					fprintf(stderr, "[dirt3-livery] Skipped %s: another pack uses this slot or the livery limit was reached.\n", name.UTF8String);
++					continue;
++				}
++				if (!overlay_root[0]) {
++					NSString *pattern = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dirt3-liveries.XXXXXX"];
++					const char *temporary = pattern.fileSystemRepresentation;
++					if (strlcpy(overlay_root, temporary, sizeof overlay_root) >= sizeof overlay_root || !mkdtemp(overlay_root)) {
++						overlay_root[0] = 0;
++						fprintf(stderr, "[dirt3-livery] Could not create a temporary texture folder.\n");
++						return;
++					}
++					atexit(remove_overlay);
++				}
++				NSString *root = [NSString stringWithUTF8String:overlay_root];
++				if (!stage_pack(files, root, slot, textures)) {
++					fprintf(stderr, "[dirt3-livery] Could not stage %s.\n", name.UTF8String);
++					continue;
++				}
++				[installed addObject:slot];
++				used += bytes;
++				fprintf(stderr, "[dirt3-livery] Loaded %s into %s.\n", name.UTF8String, slot.UTF8String);
++			}
++		}
++	}
++}
++
++static const char *relative_to(const char *path, const char *directory)
++{
++	size_t length = strlen(directory);
++	return strncmp(path, directory, length) == 0 && path[length] == '/' ? path + length + 1 : NULL;
++}
++
++const char *dirt3_livery_path(const char *path, char replacement[PATH_MAX])
++{
++	if (!path || !overlay_root[0]) return path;
++	const char *relative = path;
++	if (strncmp(relative, "./", 2) == 0) relative += 2;
++	if (strncmp(relative, "cars/models/", 12) != 0) {
++		relative = relative_to(path, selected_data);
++		if (!relative) relative = relative_to(path, original_data);
++		if (!relative) return path;
++	}
++
++	char slot_path[SlotPathSize];
++	if (!texture_slot(relative, slot_path))
++		return path;
++	int length = snprintf(replacement, PATH_MAX, "%s/%s", overlay_root, relative);
++	return length > 0 && length < PATH_MAX && access(replacement, R_OK) == 0 ? replacement : path;
++}
+diff --git a/src/libc.c b/src/libc.c
+--- a/src/libc.c
++++ b/src/libc.c
+@@ -83,7 +83,13 @@
+ 
+ static void t_fopen(uint32_t *args, struct hres *r)
+ {
+-	FILE *f = fopen(G2H(A(0)), G2H(A(1)));
++	extern const char *dirt3_livery_path(const char *, char *);
++	const char *mode = G2H(A(1));
++	const char *path = G2H(A(0));
++	char replacement[PATH_MAX];
++	if (mode && mode[0] == 'r' && !strchr(mode, '+'))
++		path = dirt3_livery_path(path, replacement);
++	FILE *f = fopen(path, mode);
+ 	if (!f) LOG("fopen(%s, %s): %s\n", (char *)G2H(A(0)), (char *)G2H(A(1)), strerror(errno));	// with -v
+ 	RET(gfile_new(f));
+ }
+diff --git a/src/libc2.c b/src/libc2.c
+--- a/src/libc2.c
++++ b/src/libc2.c
+@@ -134,10 +134,25 @@
+ 	*(uint32_t *)(p + 80) = s->st_flags;
+ 	*(uint32_t *)(p + 84) = s->st_gen;
+ }
+-static void t_stat(uint32_t *args, struct hres *r) { struct stat s; int rc = stat(G2H(A(0)), &s); if (!rc) stat_to_guest(&s, A(1)); RET(rc); }
++extern const char *dirt3_livery_path(const char *, char *);
++static void t_stat(uint32_t *args, struct hres *r)
++{
++	char replacement[PATH_MAX];
++	struct stat s;
++	int rc = stat(dirt3_livery_path(G2H(A(0)), replacement), &s);
++	if (!rc) stat_to_guest(&s, A(1));
++	RET(rc);
++}
+ static void t_lstat(uint32_t *args, struct hres *r) { struct stat s; int rc = lstat(G2H(A(0)), &s); if (!rc) stat_to_guest(&s, A(1)); RET(rc); }
+ static void t_fstat(uint32_t *args, struct hres *r) { struct stat s; int rc = fstat((int)A(0), &s); if (!rc) stat_to_guest(&s, A(1)); RET(rc); }
+-static void t_stat64(uint32_t *args, struct hres *r) { struct stat s; int rc = stat(G2H(A(0)), &s); if (!rc) stat64_to_guest(&s, A(1)); RET(rc); }
++static void t_stat64(uint32_t *args, struct hres *r)
++{
++	char replacement[PATH_MAX];
++	struct stat s;
++	int rc = stat(dirt3_livery_path(G2H(A(0)), replacement), &s);
++	if (!rc) stat64_to_guest(&s, A(1));
++	RET(rc);
++}
+ static void t_lstat64(uint32_t *args, struct hres *r) { struct stat s; int rc = lstat(G2H(A(0)), &s); if (!rc) stat64_to_guest(&s, A(1)); RET(rc); }
+ static void t_fstat64(uint32_t *args, struct hres *r) { struct stat s; int rc = fstat((int)A(0), &s); if (!rc) stat64_to_guest(&s, A(1)); RET(rc); }
+ 
+@@ -221,7 +236,10 @@
+ }
+ static int w_open(const char *p, int fl, int mode)
+ {
+-	int fd = open(p, fl, mode);
++	char replacement[PATH_MAX];
++	const char *asset = (fl & (O_ACCMODE | O_CREAT | O_TRUNC)) == O_RDONLY
++		? dirt3_livery_path(p, replacement) : p;
++	int fd = open(asset, fl, mode);
+ 	if (fd < 0 && errno == ENOENT) return dirt3_window_mode_missing_preferences(p, fl);
+ 	return fd;
+ }
